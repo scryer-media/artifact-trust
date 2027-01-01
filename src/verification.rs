@@ -986,12 +986,9 @@ fn parse_tst_info(raw: &[u8]) -> AppResult<([u8; 32], i64)> {
     let generated_at = std::str::from_utf8(generated_at.content).map_err(|_| {
         AppError::Validation("Sigstore RFC3161 generation time is not ASCII".to_string())
     })?;
-    let generated_at = chrono::NaiveDateTime::parse_from_str(generated_at, "%Y%m%d%H%M%S%.fZ")
-        .map_err(|error| {
-            AppError::Validation(format!("invalid Sigstore RFC3161 generation time: {error}"))
-        })?
-        .and_utc()
-        .timestamp();
+    let generated_at = generalized_time_unix_seconds(generated_at).map_err(|error| {
+        AppError::Validation(format!("invalid Sigstore RFC3161 generation time: {error}"))
+    })?;
     while !fields.is_empty() {
         der_take(&mut fields, "RFC3161 TSTInfo optional field")?;
     }
@@ -1957,15 +1954,105 @@ fn x509_certificate_validity(cert_der: &CertificateDer<'_>) -> AppResult<TimeWin
     })
 }
 
+/// Why a time in signed material was not read.
+#[derive(Debug)]
+enum TimeTextError {
+    /// The text is not in the one spelling the format allows.
+    Shape,
+    /// The spelling is right and the value is not a real time, or is out of range.
+    Value(jiff::Error),
+}
+
+impl std::fmt::Display for TimeTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Shape => f.write_str("the time is not written in the expected form"),
+            Self::Value(error) => error.fmt(f),
+        }
+    }
+}
+
+fn all_digits(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// An optional `.` followed by one to nine digits.
+fn is_fraction_or_empty(bytes: &[u8]) -> bool {
+    match bytes.split_first() {
+        None => true,
+        Some((b'.', digits)) => digits.len() <= 9 && all_digits(digits),
+        Some(_) => false,
+    }
+}
+
+/// Whole seconds since the Unix epoch of a DER GeneralizedTime in UTC:
+/// `YYYYMMDDhhmmss`, an optional fraction, then `Z`. A fraction is dropped.
+fn generalized_time_unix_seconds(text: &str) -> Result<i64, TimeTextError> {
+    let bytes = text.as_bytes();
+    let Some((b'Z', rest)) = bytes.split_last().map(|(last, rest)| (*last, rest)) else {
+        return Err(TimeTextError::Shape);
+    };
+    if rest.len() < 14 || !all_digits(&rest[..14]) || !is_fraction_or_empty(&rest[14..]) {
+        return Err(TimeTextError::Shape);
+    }
+    let civil =
+        jiff::civil::DateTime::strptime("%Y%m%d%H%M%S%.fZ", text).map_err(TimeTextError::Value)?;
+    jiff::tz::Offset::UTC
+        .to_timestamp(civil)
+        .map(jiff::Timestamp::as_second)
+        .map_err(TimeTextError::Value)
+}
+
+/// Whole seconds since the Unix epoch of an RFC 3339 time:
+/// `YYYY-MM-DDThh:mm:ss`, an optional fraction, then `Z` or `+hh:mm`. A
+/// fraction is dropped. Nothing else a wider parser would take is accepted.
+fn rfc3339_unix_seconds(text: &str) -> Result<i64, TimeTextError> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return Err(TimeTextError::Shape);
+    }
+    let (date_time, tail) = bytes.split_at(19);
+    let digits = |range: std::ops::Range<usize>| all_digits(&date_time[range]);
+    let separators = date_time[4] == b'-'
+        && date_time[7] == b'-'
+        && matches!(date_time[10], b'T' | b't')
+        && date_time[13] == b':'
+        && date_time[16] == b':';
+    if !(separators
+        && digits(0..4)
+        && digits(5..7)
+        && digits(8..10)
+        && digits(11..13)
+        && digits(14..16)
+        && digits(17..19))
+    {
+        return Err(TimeTextError::Shape);
+    }
+    let offset_at = tail
+        .iter()
+        .position(|byte| matches!(byte, b'Z' | b'z' | b'+' | b'-'))
+        .ok_or(TimeTextError::Shape)?;
+    let (fraction, offset) = tail.split_at(offset_at);
+    let offset_ok = match offset {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => all_digits(&[*h1, *h2, *m1, *m2]),
+        _ => false,
+    };
+    if !is_fraction_or_empty(fraction) || !offset_ok {
+        return Err(TimeTextError::Shape);
+    }
+    text.parse::<jiff::Timestamp>()
+        .map(jiff::Timestamp::as_second)
+        .map_err(TimeTextError::Value)
+}
+
 fn parse_trusted_time_window(range: &TrustedTimeRange) -> AppResult<TimeWindow> {
     let parse = |value: &str, label: &str| {
-        chrono::DateTime::parse_from_rfc3339(value)
-            .map(|value| value.timestamp())
-            .map_err(|error| {
-                AppError::Repository(format!(
-                    "invalid Sigstore trust-root {label} timestamp '{value}': {error}"
-                ))
-            })
+        rfc3339_unix_seconds(value).map_err(|error| {
+            AppError::Repository(format!(
+                "invalid Sigstore trust-root {label} timestamp '{value}': {error}"
+            ))
+        })
     };
     Ok(TimeWindow {
         start: Some(parse(&range.start, "start")?),
@@ -2358,6 +2445,80 @@ fn cert_subject_uris(cert: &Certificate) -> AppResult<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generalized_time_is_read_as_whole_utc_seconds() {
+        for (text, seconds) in [
+            ("19700101000000Z", 0),
+            ("20210112115327Z", 1_610_452_407),
+            ("20210112115327.5Z", 1_610_452_407),
+            ("20210112115327.999999999Z", 1_610_452_407),
+            ("20240229235959Z", 1_709_251_199),
+        ] {
+            assert_eq!(
+                super::generalized_time_unix_seconds(text).ok(),
+                Some(seconds),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "Z",
+            "20210112115327",
+            "2021011211532Z",
+            "20210112115327+0000",
+            "20210112115327.Z",
+            "20210112115327.1234567890Z",
+            " 20210112115327Z",
+            "20210112T115327Z",
+            "20210230115327Z",
+            "20211301115327Z",
+            "20210112245327Z",
+        ] {
+            assert!(
+                super::generalized_time_unix_seconds(text).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc3339_time_is_read_as_whole_seconds() {
+        for (text, seconds) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2021-01-12T11:53:27Z", 1_610_452_407),
+            ("2021-01-12T11:53:27.000Z", 1_610_452_407),
+            ("2021-01-12T11:53:27.999999999Z", 1_610_452_407),
+            ("2021-01-12T12:53:27+01:00", 1_610_452_407),
+            ("2021-01-12T04:53:27-07:00", 1_610_452_407),
+            ("2021-01-12t11:53:27z", 1_610_452_407),
+        ] {
+            assert_eq!(
+                super::rfc3339_unix_seconds(text).ok(),
+                Some(seconds),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "2021-01-12",
+            "2021-01-12T11:53:27",
+            "2021-01-12 11:53:27Z",
+            "2021-01-12T11:53Z",
+            "2021-01-12T11:53:27Z[UTC]",
+            "2021-01-12T11:53:27+01:00[Europe/Paris]",
+            "2021-01-12T11:53:27+0100",
+            "2021-01-12T11:53:27+01",
+            "2021-01-12T11:53:27.Z",
+            "2021-01-12T11:53:27,5Z",
+            "20210112T115327Z",
+            "2021-02-30T11:53:27Z",
+            "2021-01-12T24:00:00Z",
+            " 2021-01-12T11:53:27Z",
+        ] {
+            assert!(super::rfc3339_unix_seconds(text).is_err(), "{text}");
+        }
+    }
+
     use aws_lc_rs::{
         rand::SystemRandom,
         signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},

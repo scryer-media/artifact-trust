@@ -9,14 +9,14 @@ description = "Sigstore verification for signed application and plugin artifacts
 
 [features]
 default = ["verification"]
-verification = ["dep:aws-lc-rs", "dep:base64", "dep:chrono", "dep:const-oid", "dep:der", "dep:futures-core", "dep:reqwest", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:serde_json", "dep:serde_json_canonicalizer", "dep:sha2", "dep:tokio", "dep:tough", "dep:tracing", "dep:url", "dep:x509-cert"]
+verification = ["dep:aws-lc-rs", "dep:base64", "dep:jiff", "dep:const-oid", "dep:der", "dep:futures-core", "dep:reqwest", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:serde_json", "dep:serde_json_canonicalizer", "dep:sha2", "dep:tokio", "dep:tough", "dep:tracing", "dep:url", "dep:x509-cert"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["non-fips"], optional = true }
 base64 = { version = "0.23", optional = true }
-chrono = { version = "0.4", features = ["serde"], optional = true }
+jiff = { version = "1.2", default-features = false, features = ["std"], optional = true }
 const-oid = { version = "0.10.3", features = ["db"], optional = true }
 # The `der` x509-cert already builds; named so the precertificate TBS can derive `Sequence`.
 der = { version = "0.8", features = ["derive"], optional = true }
