@@ -2310,10 +2310,7 @@ pub(super) fn pem_encode_certificate(der: &[u8]) -> String {
     pem
 }
 
-fn cert_extension<'a>(
-    cert: &'a Certificate,
-    wanted: SignerExtension,
-) -> AppResult<Option<&'a Extension>> {
+fn cert_extension(cert: &Certificate, wanted: SignerExtension) -> AppResult<Option<&Extension>> {
     let Some(extensions) = cert.tbs_certificate().extensions() else {
         return Ok(None);
     };
