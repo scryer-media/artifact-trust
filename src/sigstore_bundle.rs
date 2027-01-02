@@ -10,8 +10,10 @@ use base64::{
 };
 use serde::{
     Deserialize, Deserializer,
-    de::{Error as _, IgnoredAny, Visitor},
+    de::{IgnoredAny, Visitor},
 };
+
+use crate::fault::BundleParseFault;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -381,22 +383,18 @@ impl<'de> Deserialize<'de> for HashAlgorithm {
 }
 
 impl Bundle {
-    pub(crate) fn from_json(text: &str) -> Result<Self, serde_json::Error> {
-        let bundle: Bundle = serde_json::from_str(text)?;
+    pub(crate) fn from_json(text: &str) -> Result<Self, BundleParseFault> {
+        let bundle: Bundle = serde_json::from_str(text).map_err(BundleParseFault::Json)?;
         // A oneof may carry at most one arm.
         if bundle.message_signature.is_some() && bundle.dsse_envelope.is_some() {
-            return Err(serde_json::Error::custom(
-                "bundle sets more than one content field",
-            ));
+            return Err(BundleParseFault::MultipleContents);
         }
         if let Some(material) = &bundle.verification_material {
             let arms = usize::from(material.certificate.is_some())
                 + usize::from(material.public_key.is_some())
                 + usize::from(material.x509_certificate_chain.is_some());
             if arms > 1 {
-                return Err(serde_json::Error::custom(
-                    "verification material sets more than one content field",
-                ));
+                return Err(BundleParseFault::MultipleVerificationMaterials);
             }
         }
         Ok(bundle)
