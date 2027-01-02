@@ -15,6 +15,8 @@ use tough::{
 };
 use url::Url;
 
+use crate::fault::TufFault;
+
 const SIGSTORE_TUF_METADATA_BASE: &str = "https://tuf-repo-cdn.sigstore.dev";
 const SIGSTORE_TUF_TARGET_BASE: &str = "https://tuf-repo-cdn.sigstore.dev/targets";
 const TRUSTED_ROOT_TARGET: &str = "trusted_root.json";
@@ -28,36 +30,36 @@ const EMBEDDED_SIGSTORE_TUF_ROOT: &[u8] = include_bytes!(concat!(
 /// client of the crate's own.
 pub(crate) async fn fetch_trusted_root_json(
     client: Option<reqwest::Client>,
-) -> Result<Vec<u8>, String> {
-    let metadata_base = Url::parse(SIGSTORE_TUF_METADATA_BASE)
-        .map_err(|error| format!("invalid Sigstore TUF metadata URL: {error}"))?;
-    let target_base = Url::parse(SIGSTORE_TUF_TARGET_BASE)
-        .map_err(|error| format!("invalid Sigstore TUF target URL: {error}"))?;
+) -> Result<Vec<u8>, TufFault> {
+    let metadata_base = Url::parse(SIGSTORE_TUF_METADATA_BASE).map_err(TufFault::MetadataUrl)?;
+    let target_base = Url::parse(SIGSTORE_TUF_TARGET_BASE).map_err(TufFault::TargetUrl)?;
 
     let client = match client {
         Some(client) => client,
         // `Client::new` panics when the host has not installed a TLS provider.
         None => reqwest::Client::builder()
             .build()
-            .map_err(|error| format!("failed to build the Sigstore TUF HTTP client: {error}"))?,
+            .map_err(TufFault::HttpClient)?,
     };
     let repository = RepositoryLoader::new(&EMBEDDED_SIGSTORE_TUF_ROOT, metadata_base, target_base)
         .transport(HttpsTransport { client })
         .expiration_enforcement(ExpirationEnforcement::Safe)
         .load()
         .await
-        .map_err(|error| format!("failed to load the Sigstore TUF repository: {error}"))?;
+        .map_err(|error| TufFault::Load(Box::new(error)))?;
 
     let target = TargetName::new(TRUSTED_ROOT_TARGET)
-        .map_err(|error| format!("invalid Sigstore TUF target name: {error}"))?;
+        .map_err(|error| TufFault::TargetName(Box::new(error)))?;
     repository
         .read_target(&target)
         .await
-        .map_err(|error| format!("failed to read Sigstore TUF target: {error}"))?
-        .ok_or_else(|| format!("Sigstore TUF repository has no {TRUSTED_ROOT_TARGET} target"))?
+        .map_err(|error| TufFault::ReadTarget(Box::new(error)))?
+        .ok_or(TufFault::TargetMissing {
+            target: TRUSTED_ROOT_TARGET,
+        })?
         .into_vec()
         .await
-        .map_err(|error| format!("failed to download Sigstore TUF target: {error}"))
+        .map_err(|error| TufFault::Download(Box::new(error)))
 }
 
 #[derive(Clone, Debug)]

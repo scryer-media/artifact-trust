@@ -2,6 +2,10 @@
 //! Network trust refresh requires the host to initialize its TLS crypto provider.
 use serde::{Deserialize, Serialize};
 
+pub mod fault;
+
+use fault::{RepositoryFault, ValidationFault};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RequiredSigner {
     pub github_repository: String,
@@ -14,9 +18,9 @@ pub struct RequiredSigner {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("validation: {0}")]
-    Validation(String),
+    Validation(#[from] ValidationFault),
     #[error("repository: {0}")]
-    Repository(String),
+    Repository(#[from] RepositoryFault),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -18,7 +18,10 @@ use tracing::{info, warn};
 use webpki::{EndEntityCert, KeyUsage};
 use x509_cert::{
     Certificate,
-    der::{Decode, DecodePem, Encode, asn1::Utf8StringRef},
+    der::{
+        Decode, DecodePem, Encode,
+        asn1::{ObjectIdentifier, Utf8StringRef},
+    },
     ext::{
         Extension,
         pkix::{
@@ -31,21 +34,17 @@ use x509_cert::{
 
 use crate::{
     Error as AppError, RequiredSigner, Result as AppResult,
+    fault::{
+        DerFault, DerField, HashField, KeyDetails, RekorBodyField, RepositoryFault,
+        SignerExtension, TimeBound, TimeTextError, TrustRootField, TrustedAuthority, TrustedLog,
+        ValidationFault,
+    },
     sigstore_bundle::{self, Bundle, InclusionProof, TransparencyLogEntry},
     tuf_refresh,
     verification_key::VerificationKey,
 };
 
-const SIGSTORE_OIDC_ISSUER_OID: &str = "1.3.6.1.4.1.57264.1.1";
-const SIGSTORE_GITHUB_WORKFLOW_REPOSITORY_OID: &str = "1.3.6.1.4.1.57264.1.5";
-const SIGSTORE_OIDC_ISSUER_V2_OID: &str = "1.3.6.1.4.1.57264.1.8";
-const SIGSTORE_BUILD_SIGNER_URI_OID: &str = "1.3.6.1.4.1.57264.1.9";
-const SIGSTORE_SOURCE_REPOSITORY_URI_OID: &str = "1.3.6.1.4.1.57264.1.12";
-const SIGSTORE_BUILD_CONFIG_URI_OID: &str = "1.3.6.1.4.1.57264.1.18";
 const GITHUB_ACTIONS_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
-const SIGSTORE_BUNDLE_V03_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
-const SIGSTORE_BUNDLE_V03_LEGACY_MEDIA_TYPE: &str =
-    "application/vnd.dev.sigstore.bundle+json;version=0.3";
 const OID_CMS_SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
 const OID_TST_INFO: &[u8] = &[
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x04,
@@ -69,10 +68,66 @@ const EMBEDDED_SIGSTORE_TRUST_ROOT_PROVENANCE: &[u8] = include_bytes!(concat!(
     "/trust/sigstore-trusted-root.provenance.json"
 ));
 
+/// The two spellings of the v0.3 bundle media type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleMediaType {
+    V03,
+    V03Legacy,
+}
+
+impl BundleMediaType {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::V03 => "application/vnd.dev.sigstore.bundle.v0.3+json",
+            Self::V03Legacy => "application/vnd.dev.sigstore.bundle+json;version=0.3",
+        }
+    }
+
+    fn from_wire(word: &str) -> Option<Self> {
+        [Self::V03, Self::V03Legacy]
+            .into_iter()
+            .find(|known| known.as_str() == word)
+    }
+}
+
+/// The kind and version of a Rekor entry.
+enum RekorEntryKind {
+    HashedRekordV001,
+    Unsupported { kind: String, version: String },
+}
+
+impl RekorEntryKind {
+    fn from_wire(kind: &str, version: &str) -> Self {
+        match (kind, version) {
+            ("hashedrekord", "0.0.1") => Self::HashedRekordV001,
+            _ => Self::Unsupported {
+                kind: kind.to_string(),
+                version: version.to_string(),
+            },
+        }
+    }
+}
+
+/// The digest algorithm a `hashedrekord` body names, in any letter case.
+enum RekorDigestAlgorithm {
+    Sha256,
+    Unsupported(String),
+}
+
+impl RekorDigestAlgorithm {
+    fn from_wire(word: &str) -> Self {
+        if word.eq_ignore_ascii_case("sha256") {
+            Self::Sha256
+        } else {
+            Self::Unsupported(word.to_string())
+        }
+    }
+}
+
 struct TimedVerificationKey {
     key: VerificationKey,
     valid_for: TimeWindow,
-    key_details: String,
+    key_details: KeyDetails,
 }
 
 type RekorVerificationKeys = BTreeMap<String, TimedVerificationKey>;
@@ -170,7 +225,7 @@ struct TrustedLogId {
 #[serde(rename_all = "camelCase")]
 struct TrustedPublicKey {
     raw_bytes: String,
-    key_details: String,
+    key_details: KeyDetails,
     valid_for: TrustedTimeRange,
 }
 
@@ -220,14 +275,12 @@ pub async fn verify_signed_blob(
         .get_or_init(|| Semaphore::new(2))
         .acquire()
         .await
-        .map_err(|_| AppError::Repository("plugin verification worker is closed".to_string()))?;
+        .map_err(|_| AppError::Repository(RepositoryFault::WorkerClosed))?;
     let result = tokio::task::spawn_blocking(move || {
         verify_signed_blob_blocking(&raw, &bundle_raw, &required_signer, &trust_material)
     })
     .await
-    .map_err(|error| {
-        AppError::Repository(format!("plugin signature verification panicked: {error}"))
-    })?;
+    .map_err(|error| AppError::Repository(RepositoryFault::WorkerPanicked(error)))?;
     drop(permit);
     result
 }
@@ -239,16 +292,14 @@ fn verify_signed_blob_blocking(
     trust_material: &SigstoreTrustMaterial,
 ) -> AppResult<()> {
     let bundle_text = std::str::from_utf8(bundle_raw)
-        .map_err(|error| AppError::Validation(format!("invalid Sigstore bundle UTF-8: {error}")))?;
-    let bundle_json: serde_json::Value = serde_json::from_str(bundle_text).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore bundle: {error}"))
-    })?;
+        .map_err(|error| AppError::Validation(ValidationFault::BundleUtf8(error)))?;
+    let bundle_json: serde_json::Value = serde_json::from_str(bundle_text)
+        .map_err(|error| AppError::Validation(ValidationFault::BundleJson(error)))?;
     let is_legacy = bundle_json.get("base64Signature").is_some();
     let is_v03 = bundle_json.get("messageSignature").is_some();
     if is_legacy == is_v03 {
         return Err(AppError::Validation(
-            "unsupported Sigstore bundle content; expected a Cosign v2 blob signature or a Sigstore v0.3 message signature"
-                .to_string(),
+            ValidationFault::UnsupportedBundleContent,
         ));
     }
 
@@ -290,69 +341,57 @@ fn verify_v03_signed_blob(
     required_signer: &RequiredSigner,
     trust_material: &SigstoreTrustMaterial,
 ) -> AppResult<()> {
-    let bundle = Bundle::from_json(bundle_text).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore v0.3 bundle: {error}"))
-    })?;
-    if !matches!(
-        bundle.media_type.as_str(),
-        SIGSTORE_BUNDLE_V03_MEDIA_TYPE | SIGSTORE_BUNDLE_V03_LEGACY_MEDIA_TYPE
-    ) {
-        return Err(AppError::Validation(format!(
-            "unsupported Sigstore message-signature bundle media type: {}",
-            bundle.media_type
-        )));
+    let bundle = Bundle::from_json(bundle_text)
+        .map_err(|error| AppError::Validation(ValidationFault::V03BundleParse(error)))?;
+    if BundleMediaType::from_wire(&bundle.media_type).is_none() {
+        return Err(AppError::Validation(
+            ValidationFault::UnsupportedBundleMediaType(bundle.media_type),
+        ));
     }
 
-    let verification_material = bundle.verification_material.ok_or_else(|| {
-        AppError::Validation("Sigstore v0.3 bundle is missing verification material".to_string())
-    })?;
+    let verification_material = bundle.verification_material.ok_or(AppError::Validation(
+        ValidationFault::MissingVerificationMaterial,
+    ))?;
     let rfc3161_timestamps = verification_material
         .timestamp_verification_data
         .as_ref()
         .map(|timestamps| timestamps.rfc3161_timestamps.as_slice())
         .unwrap_or_default();
     if rfc3161_timestamps.len() > 4 {
-        return Err(AppError::Validation(
-            "Sigstore v0.3 bundle contains too many RFC3161 timestamps".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::TooManyTimestamps));
     }
     let [tlog_entry] = verification_material.tlog_entries.as_slice() else {
-        return Err(AppError::Validation(
-            "Sigstore v0.3 bundle must contain exactly one transparency-log entry".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::TlogEntryCount));
     };
     let Some(certificate) = verification_material.certificate.as_ref() else {
         return Err(AppError::Validation(
-            "Sigstore v0.3 keyless bundle must contain exactly one leaf certificate".to_string(),
+            ValidationFault::MissingLeafCertificate,
         ));
     };
     if certificate.raw_bytes.is_empty() {
-        return Err(AppError::Validation(
-            "Sigstore v0.3 bundle contains an empty leaf certificate".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::EmptyLeafCertificate));
     }
 
     let Some(message_signature) = bundle.message_signature else {
         return Err(AppError::Validation(
-            "Sigstore v0.3 plugin bundle must contain a message signature".to_string(),
+            ValidationFault::MissingMessageSignature,
         ));
     };
     if message_signature.signature.is_empty() {
-        return Err(AppError::Validation(
-            "Sigstore v0.3 bundle contains an empty message signature".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::EmptyMessageSignature));
     }
-    let message_digest = message_signature.message_digest.as_ref().ok_or_else(|| {
-        AppError::Validation("Sigstore v0.3 bundle is missing its artifact digest".to_string())
-    })?;
+    let message_digest = message_signature
+        .message_digest
+        .as_ref()
+        .ok_or(AppError::Validation(ValidationFault::MissingArtifactDigest))?;
     if message_digest.algorithm != sigstore_bundle::HashAlgorithm::Sha2_256 {
         return Err(AppError::Validation(
-            "Sigstore v0.3 plugin bundle must identify the artifact with SHA-256".to_string(),
+            ValidationFault::ArtifactDigestNotSha256,
         ));
     }
     if *message_digest.digest != *Sha256::digest(raw) {
         return Err(AppError::Validation(
-            "Sigstore v0.3 bundle digest does not match the plugin artifact".to_string(),
+            ValidationFault::ArtifactDigestMismatch,
         ));
     }
 
@@ -388,48 +427,45 @@ fn verify_v03_tlog_entry(
     rekor_keys: &RekorVerificationKeys,
 ) -> AppResult<i64> {
     if entry.log_index < 0 || entry.integrated_time < 0 || entry.canonicalized_body.is_empty() {
+        return Err(AppError::Validation(ValidationFault::InvalidTlogEntry));
+    }
+    let kind_version = entry.kind_version.as_ref().ok_or(AppError::Validation(
+        ValidationFault::MissingRekorKindVersion,
+    ))?;
+    if let RekorEntryKind::Unsupported { kind, version } =
+        RekorEntryKind::from_wire(&kind_version.kind, &kind_version.version)
+    {
         return Err(AppError::Validation(
-            "Sigstore v0.3 transparency-log entry has invalid required fields".to_string(),
+            ValidationFault::UnsupportedRekorEntry { kind, version },
         ));
     }
-    let kind_version = entry.kind_version.as_ref().ok_or_else(|| {
-        AppError::Validation("Sigstore v0.3 bundle is missing the Rekor kind/version".to_string())
-    })?;
-    if kind_version.kind != "hashedrekord" || kind_version.version != "0.0.1" {
-        return Err(AppError::Validation(
-            "unsupported Sigstore v0.3 Rekor entry; expected hashedrekord v0.0.1".to_string(),
-        ));
-    }
-    let log_id = entry.log_id.as_ref().ok_or_else(|| {
-        AppError::Validation("Sigstore v0.3 bundle is missing the Rekor log ID".to_string())
-    })?;
+    let log_id = entry
+        .log_id
+        .as_ref()
+        .ok_or(AppError::Validation(ValidationFault::MissingRekorLogId))?;
     if log_id.key_id.len() != 32 {
-        return Err(AppError::Validation(
-            "Sigstore v0.3 bundle contains an invalid Rekor log ID".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::InvalidRekorLogId));
     }
     let log_id_hex = lower_hex(&log_id.key_id);
     let rekor_key = rekor_keys.get(&log_id_hex).ok_or_else(|| {
-        AppError::Validation(format!(
-            "Sigstore Rekor public key '{log_id_hex}' is not trusted"
-        ))
+        AppError::Validation(ValidationFault::RekorKeyNotTrusted {
+            log_id: log_id_hex.clone(),
+        })
     })?;
     if !rekor_key.valid_for.contains(entry.integrated_time) {
-        return Err(AppError::Validation(format!(
-            "Sigstore Rekor public key '{log_id_hex}' was not valid at the integrated time"
-        )));
+        return Err(AppError::Validation(ValidationFault::RekorKeyNotValid {
+            log_id: log_id_hex,
+        }));
     }
 
-    let inclusion_promise = entry.inclusion_promise.as_ref().ok_or_else(|| {
-        AppError::Validation(
-            "Sigstore v0.3 bundle requires a Rekor inclusion promise for trusted signing time"
-                .to_string(),
-        )
-    })?;
+    let inclusion_promise = entry
+        .inclusion_promise
+        .as_ref()
+        .ok_or(AppError::Validation(
+            ValidationFault::MissingInclusionPromise,
+        ))?;
     if inclusion_promise.signed_entry_timestamp.is_empty() {
-        return Err(AppError::Validation(
-            "Sigstore v0.3 bundle contains an empty Rekor inclusion promise".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::EmptyInclusionPromise));
     }
     let payload = RekorPayload {
         body: base64::engine::general_purpose::STANDARD.encode(&entry.canonicalized_body),
@@ -438,9 +474,7 @@ fn verify_v03_tlog_entry(
         log_id: log_id_hex.clone(),
     };
     let canonical_payload = serde_json_canonicalizer::to_vec(&payload).map_err(|error| {
-        AppError::Validation(format!(
-            "failed to canonicalize Sigstore v0.3 Rekor payload: {error}"
-        ))
+        AppError::Validation(ValidationFault::V03RekorPayloadCanonicalize(error))
     })?;
     rekor_key
         .key
@@ -448,17 +482,12 @@ fn verify_v03_tlog_entry(
             &canonical_payload,
             &inclusion_promise.signed_entry_timestamp,
         )
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "Sigstore v0.3 Rekor inclusion-promise verification failed: {error}"
-            ))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::InclusionPromiseSignature(error)))?;
 
-    let proof = entry.inclusion_proof.as_ref().ok_or_else(|| {
-        AppError::Validation(
-            "Sigstore v0.3 bundle is missing its Rekor inclusion proof".to_string(),
-        )
-    })?;
+    let proof = entry
+        .inclusion_proof
+        .as_ref()
+        .ok_or(AppError::Validation(ValidationFault::MissingInclusionProof))?;
     verify_v03_inclusion_proof(
         proof,
         &entry.canonicalized_body,
@@ -474,28 +503,25 @@ fn verify_v03_inclusion_proof(
     rekor_key: &VerificationKey,
     log_key_id: &[u8],
 ) -> AppResult<()> {
-    let leaf_index = u64::try_from(proof.log_index).map_err(|_| {
-        AppError::Validation("Sigstore Rekor inclusion proof has a negative index".to_string())
-    })?;
-    let tree_size = u64::try_from(proof.tree_size).map_err(|_| {
-        AppError::Validation("Sigstore Rekor inclusion proof has an invalid tree size".to_string())
-    })?;
+    let leaf_index = u64::try_from(proof.log_index)
+        .map_err(|_| AppError::Validation(ValidationFault::InclusionProofNegativeIndex))?;
+    let tree_size = u64::try_from(proof.tree_size)
+        .map_err(|_| AppError::Validation(ValidationFault::InclusionProofTreeSize))?;
     if tree_size == 0 || leaf_index >= tree_size {
         return Err(AppError::Validation(
-            "Sigstore Rekor inclusion proof index is outside its tree".to_string(),
+            ValidationFault::InclusionProofIndexOutsideTree,
         ));
     }
-    let root_hash = slice_to_sha256(&proof.root_hash, "Rekor inclusion-proof root")?;
+    let root_hash = slice_to_sha256(&proof.root_hash, HashField::RekorProofRoot)?;
     let proof_hashes = proof
         .hashes
         .iter()
-        .map(|hash| slice_to_sha256(hash, "Rekor inclusion-proof hash"))
+        .map(|hash| slice_to_sha256(hash, HashField::RekorProofHash))
         .collect::<AppResult<Vec<_>>>()?;
-    let checkpoint = proof.checkpoint.as_ref().ok_or_else(|| {
-        AppError::Validation(
-            "Sigstore v0.3 Rekor inclusion proof is missing its signed checkpoint".to_string(),
-        )
-    })?;
+    let checkpoint = proof
+        .checkpoint
+        .as_ref()
+        .ok_or(AppError::Validation(ValidationFault::MissingCheckpoint))?;
     verify_rekor_checkpoint(
         &checkpoint.envelope,
         tree_size,
@@ -509,7 +535,7 @@ fn verify_v03_inclusion_proof(
         merkle_root_from_inclusion_proof(leaf_index, tree_size, leaf_hash, &proof_hashes)?;
     if computed_root != root_hash {
         return Err(AppError::Validation(
-            "Sigstore Rekor inclusion proof does not match its signed tree root".to_string(),
+            ValidationFault::InclusionProofRootMismatch,
         ));
     }
     Ok(())
@@ -523,73 +549,63 @@ fn verify_rekor_checkpoint(
     log_key_id: &[u8],
 ) -> AppResult<()> {
     if envelope.contains('\r') {
-        return Err(AppError::Validation(
-            "Sigstore Rekor checkpoint contains unsupported line endings".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::CheckpointLineEndings));
     }
-    let (note, signatures) = envelope.split_once("\n\n").ok_or_else(|| {
-        AppError::Validation("Sigstore Rekor checkpoint has an invalid envelope".to_string())
-    })?;
+    let (note, signatures) = envelope
+        .split_once("\n\n")
+        .ok_or(AppError::Validation(ValidationFault::CheckpointEnvelope))?;
     let mut note_lines = note.split('\n');
     let origin = note_lines.next().unwrap_or_default();
     let checkpoint_size = note_lines
         .next()
-        .ok_or_else(|| {
-            AppError::Validation("Sigstore Rekor checkpoint is missing its tree size".to_string())
-        })?
+        .ok_or(AppError::Validation(
+            ValidationFault::CheckpointMissingTreeSize,
+        ))?
         .parse::<u64>()
-        .map_err(|_| {
-            AppError::Validation("Sigstore Rekor checkpoint has an invalid tree size".to_string())
-        })?;
-    let checkpoint_root = note_lines.next().ok_or_else(|| {
-        AppError::Validation("Sigstore Rekor checkpoint is missing its root hash".to_string())
-    })?;
+        .map_err(|_| AppError::Validation(ValidationFault::CheckpointInvalidTreeSize))?;
+    let checkpoint_root = note_lines
+        .next()
+        .ok_or(AppError::Validation(ValidationFault::CheckpointMissingRoot))?;
     if origin.is_empty() || checkpoint_size != proof_tree_size {
         return Err(AppError::Validation(
-            "Sigstore Rekor checkpoint does not match the inclusion-proof tree size".to_string(),
+            ValidationFault::CheckpointTreeSizeMismatch,
         ));
     }
     let checkpoint_root = base64::engine::general_purpose::STANDARD
         .decode(checkpoint_root.as_bytes())
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "invalid Sigstore Rekor checkpoint root encoding: {error}"
-            ))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::CheckpointRootEncoding(error)))?;
     if checkpoint_root.as_slice() != proof_root_hash {
         return Err(AppError::Validation(
-            "Sigstore Rekor checkpoint does not match the inclusion-proof root".to_string(),
+            ValidationFault::CheckpointRootMismatch,
         ));
     }
 
     let signed_note = format!("{note}\n");
-    let expected_hint = log_key_id.get(..4).ok_or_else(|| {
-        AppError::Validation("Sigstore Rekor log ID is too short for a checkpoint".to_string())
-    })?;
+    let expected_hint = log_key_id.get(..4).ok_or(AppError::Validation(
+        ValidationFault::CheckpointLogIdTooShort,
+    ))?;
     let mut saw_signature = false;
     for line in signatures.lines().filter(|line| !line.is_empty()) {
         saw_signature = true;
-        let line = line.strip_prefix("— ").ok_or_else(|| {
-            AppError::Validation("Sigstore Rekor checkpoint signature is malformed".to_string())
-        })?;
-        let (name, encoded_signature) = line.split_once(' ').ok_or_else(|| {
-            AppError::Validation("Sigstore Rekor checkpoint signature is malformed".to_string())
-        })?;
+        let line = line.strip_prefix("— ").ok_or(AppError::Validation(
+            ValidationFault::CheckpointSignatureMalformed,
+        ))?;
+        let (name, encoded_signature) = line.split_once(' ').ok_or(AppError::Validation(
+            ValidationFault::CheckpointSignatureMalformed,
+        ))?;
         if name.is_empty() || encoded_signature.is_empty() || encoded_signature.contains(' ') {
             return Err(AppError::Validation(
-                "Sigstore Rekor checkpoint signature is malformed".to_string(),
+                ValidationFault::CheckpointSignatureMalformed,
             ));
         }
         let signature = base64::engine::general_purpose::STANDARD
             .decode(encoded_signature.as_bytes())
             .map_err(|error| {
-                AppError::Validation(format!(
-                    "invalid Sigstore Rekor checkpoint signature encoding: {error}"
-                ))
+                AppError::Validation(ValidationFault::CheckpointSignatureEncoding(error))
             })?;
         let Some((key_hint, raw_signature)) = signature.split_at_checked(4) else {
             return Err(AppError::Validation(
-                "Sigstore Rekor checkpoint signature is too short".to_string(),
+                ValidationFault::CheckpointSignatureTooShort,
             ));
         };
         if key_hint == expected_hint
@@ -602,11 +618,11 @@ fn verify_rekor_checkpoint(
     }
     if !saw_signature {
         return Err(AppError::Validation(
-            "Sigstore Rekor checkpoint is missing its signature".to_string(),
+            ValidationFault::CheckpointMissingSignature,
         ));
     }
     Err(AppError::Validation(
-        "Sigstore Rekor checkpoint signature verification failed".to_string(),
+        ValidationFault::CheckpointSignatureMismatch,
     ))
 }
 
@@ -620,10 +636,12 @@ fn merkle_root_from_inclusion_proof(
     let border = (leaf_index >> inner).count_ones() as u64;
     let expected_len = inner + border;
     if proof_hashes.len() as u64 != expected_len {
-        return Err(AppError::Validation(format!(
-            "Sigstore Rekor inclusion proof has {} hashes; expected {expected_len}",
-            proof_hashes.len()
-        )));
+        return Err(AppError::Validation(
+            ValidationFault::InclusionProofHashCount {
+                actual: proof_hashes.len(),
+                expected: expected_len,
+            },
+        ));
     }
 
     let mut root = leaf_hash;
@@ -657,10 +675,10 @@ fn sha256_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
         .into()
 }
 
-fn slice_to_sha256(value: &[u8], label: &str) -> AppResult<[u8; 32]> {
-    value.try_into().map_err(|_| {
-        AppError::Validation(format!("Sigstore {label} must contain exactly 32 bytes"))
-    })
+fn slice_to_sha256(value: &[u8], field: HashField) -> AppResult<[u8; 32]> {
+    value
+        .try_into()
+        .map_err(|_| AppError::Validation(ValidationFault::HashLength(field)))
 }
 
 #[derive(Clone, Copy)]
@@ -697,12 +715,12 @@ fn verify_rfc3161_timestamp(
     let parsed = parse_rfc3161_timestamp(timestamp)?;
     if parsed.message_imprint != Sha256::digest(message_signature).as_slice() {
         return Err(AppError::Validation(
-            "Sigstore RFC3161 timestamp does not bind the plugin signature".to_string(),
+            ValidationFault::TimestampSignatureMismatch,
         ));
     }
     if parsed.signed_message_digest != Sha256::digest(parsed.tst_info).as_slice() {
         return Err(AppError::Validation(
-            "Sigstore RFC3161 CMS message digest does not bind the timestamp info".to_string(),
+            ValidationFault::TimestampInfoDigestMismatch,
         ));
     }
 
@@ -721,19 +739,14 @@ fn verify_rfc3161_timestamp(
         if Sha256::digest(signer_der.as_ref()).as_slice() != parsed.signing_certificate_digest {
             continue;
         }
-        let signer = Certificate::from_der(signer_der.as_ref()).map_err(|error| {
-            AppError::Validation(format!(
-                "failed to parse Sigstore timestamp signer certificate: {error}"
-            ))
-        })?;
+        let signer = Certificate::from_der(signer_der.as_ref())
+            .map_err(|error| AppError::Validation(ValidationFault::TimestampSignerParse(error)))?;
         let signer_issuer = signer
             .tbs_certificate()
             .issuer()
             .to_der()
             .map_err(|error| {
-                AppError::Validation(format!(
-                    "failed to encode Sigstore timestamp signer issuer: {error}"
-                ))
+                AppError::Validation(ValidationFault::TimestampSignerIssuerEncode(error))
             })?;
         if signer_issuer != parsed.signer_issuer
             || signer.tbs_certificate().serial_number().as_bytes() != parsed.signer_serial
@@ -742,9 +755,7 @@ fn verify_rfc3161_timestamp(
         }
 
         let end_entity = EndEntityCert::try_from(signer_der).map_err(|error| {
-            AppError::Validation(format!(
-                "invalid Sigstore timestamp signer certificate: {error}"
-            ))
+            AppError::Validation(ValidationFault::TimestampSignerInvalid(error))
         })?;
         let verification_time = rekor_integrated_time(parsed.generated_at)?;
         if end_entity
@@ -766,9 +777,7 @@ fn verify_rfc3161_timestamp(
             .subject_public_key_info()
             .to_der()
             .map_err(|error| {
-                AppError::Validation(format!(
-                    "failed to encode Sigstore timestamp signer public key: {error}"
-                ))
+                AppError::Validation(ValidationFault::TimestampSignerKeyEncode(error))
             })?;
         if verify_cms_signature(
             parsed.signature_algorithm,
@@ -780,9 +789,7 @@ fn verify_rfc3161_timestamp(
         }
     }
 
-    Err(AppError::Validation(
-        "Sigstore RFC3161 timestamp signature or timestamp-authority chain is invalid".to_string(),
-    ))
+    Err(AppError::Validation(ValidationFault::TimestampUntrusted))
 }
 
 fn verify_cms_signature(
@@ -812,135 +819,143 @@ fn verify_cms_signature(
 }
 
 fn parse_rfc3161_timestamp(raw: &[u8]) -> AppResult<ParsedRfc3161Timestamp<'_>> {
-    let response = der_exact(raw, 0x30, "RFC3161 timestamp response")?;
+    let response = der_exact(raw, 0x30, DerField::Rfc3161TimestampResponse)?;
     let mut response_fields = response.content;
-    let status = der_take_expected(&mut response_fields, 0x30, "RFC3161 status")?;
+    let status = der_take_expected(&mut response_fields, 0x30, DerField::Rfc3161Status)?;
     let mut status_fields = status.content;
     let status_code = der_positive_integer(
-        der_take_expected(&mut status_fields, 0x02, "RFC3161 status code")?,
-        "RFC3161 status code",
+        der_take_expected(&mut status_fields, 0x02, DerField::Rfc3161StatusCode)?,
+        DerField::Rfc3161StatusCode,
     )?;
     if status_code != [0] && status_code != [1] {
-        return Err(AppError::Validation(
-            "Sigstore RFC3161 timestamp authority did not grant the timestamp".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::TimestampNotGranted));
     }
     while !status_fields.is_empty() {
-        der_take(&mut status_fields, "RFC3161 status field")?;
+        der_take(&mut status_fields, DerField::Rfc3161StatusField)?;
     }
     let token = der_take_expected(
         &mut response_fields,
         0x30,
-        "RFC3161 timestamp CMS content info",
+        DerField::Rfc3161TimestampCmsContentInfo,
     )?;
-    der_require_empty(response_fields, "RFC3161 timestamp response")?;
+    der_require_empty(response_fields, DerField::Rfc3161TimestampResponse)?;
 
     let mut content_info = token.content;
     der_expect_oid(
         &mut content_info,
         OID_CMS_SIGNED_DATA,
-        "CMS signed-data content type",
+        DerField::CmsSignedDataContentType,
     )?;
     let signed_data_wrapper =
-        der_take_expected(&mut content_info, 0xa0, "CMS signed-data wrapper")?;
-    der_require_empty(content_info, "CMS content info")?;
+        der_take_expected(&mut content_info, 0xa0, DerField::CmsSignedDataWrapper)?;
+    der_require_empty(content_info, DerField::CmsContentInfo)?;
     let signed_data = der_exact(
         signed_data_wrapper.content,
         0x30,
-        "CMS signed-data sequence",
+        DerField::CmsSignedDataSequence,
     )?;
     parse_rfc3161_signed_data(signed_data.content)
 }
 
 fn parse_rfc3161_signed_data(mut fields: &[u8]) -> AppResult<ParsedRfc3161Timestamp<'_>> {
     let signed_data_version = der_positive_integer(
-        der_take_expected(&mut fields, 0x02, "CMS signed-data version")?,
-        "CMS signed-data version",
+        der_take_expected(&mut fields, 0x02, DerField::CmsSignedDataVersion)?,
+        DerField::CmsSignedDataVersion,
     )?;
     if signed_data_version != [3] {
         return Err(AppError::Validation(
-            "unsupported Sigstore RFC3161 CMS signed-data version".to_string(),
+            ValidationFault::TimestampSignedDataVersion,
         ));
     }
-    let digest_algorithms = der_take_expected(&mut fields, 0x31, "CMS digest algorithms")?;
+    let digest_algorithms = der_take_expected(&mut fields, 0x31, DerField::CmsDigestAlgorithms)?;
     let digest_algorithm = der_exact(
         digest_algorithms.content,
         0x30,
-        "CMS SHA-256 digest algorithm",
+        DerField::CmsSha256DigestAlgorithm,
     )?;
     parse_sha256_algorithm_identifier(digest_algorithm)?;
 
-    let encapsulated = der_take_expected(&mut fields, 0x30, "CMS encapsulated content")?;
+    let encapsulated = der_take_expected(&mut fields, 0x30, DerField::CmsEncapsulatedContent)?;
     let mut encapsulated_fields = encapsulated.content;
     der_expect_oid(
         &mut encapsulated_fields,
         OID_TST_INFO,
-        "RFC3161 TSTInfo content type",
+        DerField::Rfc3161TstInfoContentType,
     )?;
     let content_wrapper = der_take_expected(
         &mut encapsulated_fields,
         0xa0,
-        "CMS timestamp content wrapper",
+        DerField::CmsTimestampContentWrapper,
     )?;
-    der_require_empty(encapsulated_fields, "CMS encapsulated content")?;
-    let tst_info = der_exact(content_wrapper.content, 0x04, "RFC3161 TSTInfo octets")?.content;
+    der_require_empty(encapsulated_fields, DerField::CmsEncapsulatedContent)?;
+    let tst_info = der_exact(
+        content_wrapper.content,
+        0x04,
+        DerField::Rfc3161TstInfoOctets,
+    )?
+    .content;
 
     if fields.first() == Some(&0xa0) {
-        der_take(&mut fields, "CMS embedded certificates")?;
+        der_take(&mut fields, DerField::CmsEmbeddedCertificates)?;
     }
     if fields.first() == Some(&0xa1) {
         return Err(AppError::Validation(
-            "Sigstore RFC3161 timestamps with CMS revocation data are unsupported".to_string(),
+            ValidationFault::TimestampRevocationData,
         ));
     }
-    let signer_infos = der_take_expected(&mut fields, 0x31, "CMS signer infos")?;
-    der_require_empty(fields, "CMS signed data")?;
-    let signer_info = der_exact(signer_infos.content, 0x30, "CMS signer info")?;
+    let signer_infos = der_take_expected(&mut fields, 0x31, DerField::CmsSignerInfos)?;
+    der_require_empty(fields, DerField::CmsSignedData)?;
+    let signer_info = der_exact(signer_infos.content, 0x30, DerField::CmsSignerInfo)?;
 
     let (message_imprint, generated_at) = parse_tst_info(tst_info)?;
     let mut signer_fields = signer_info.content;
     let signer_info_version = der_positive_integer(
-        der_take_expected(&mut signer_fields, 0x02, "CMS signer-info version")?,
-        "CMS signer-info version",
+        der_take_expected(&mut signer_fields, 0x02, DerField::CmsSignerInfoVersion)?,
+        DerField::CmsSignerInfoVersion,
     )?;
     if signer_info_version != [1] {
         return Err(AppError::Validation(
-            "unsupported Sigstore RFC3161 CMS signer-info version".to_string(),
+            ValidationFault::TimestampSignerInfoVersion,
         ));
     }
-    let signer_identifier = der_take_expected(&mut signer_fields, 0x30, "CMS signer identifier")?;
+    let signer_identifier =
+        der_take_expected(&mut signer_fields, 0x30, DerField::CmsSignerIdentifier)?;
     let mut signer_identifier_fields = signer_identifier.content;
-    let signer_issuer =
-        der_take_expected(&mut signer_identifier_fields, 0x30, "CMS signer issuer")?;
+    let signer_issuer = der_take_expected(
+        &mut signer_identifier_fields,
+        0x30,
+        DerField::CmsSignerIssuer,
+    )?;
     let signer_serial = der_positive_integer(
         der_take_expected(
             &mut signer_identifier_fields,
             0x02,
-            "CMS signer serial number",
+            DerField::CmsSignerSerialNumber,
         )?,
-        "CMS signer serial number",
+        DerField::CmsSignerSerialNumber,
     )?
     .to_vec();
-    der_require_empty(signer_identifier_fields, "CMS signer identifier")?;
+    der_require_empty(signer_identifier_fields, DerField::CmsSignerIdentifier)?;
     parse_sha256_algorithm_identifier(der_take_expected(
         &mut signer_fields,
         0x30,
-        "CMS signer digest algorithm",
+        DerField::CmsSignerDigestAlgorithm,
     )?)?;
-    let signed_attributes = der_take_expected(&mut signer_fields, 0xa0, "CMS signed attributes")?;
+    let signed_attributes =
+        der_take_expected(&mut signer_fields, 0xa0, DerField::CmsSignedAttributes)?;
     let (signed_message_digest, signing_certificate_digest) =
         parse_signed_attributes(signed_attributes.content)?;
     let signed_attributes = der_wrap(0x31, signed_attributes.content);
     let signature_algorithm = parse_cms_signature_algorithm(der_take_expected(
         &mut signer_fields,
         0x30,
-        "CMS signature algorithm",
+        DerField::CmsSignatureAlgorithm,
     )?)?;
-    let signature = der_take_expected(&mut signer_fields, 0x04, "CMS signature")?.content;
+    let signature = der_take_expected(&mut signer_fields, 0x04, DerField::CmsSignature)?.content;
     if signer_fields.first() == Some(&0xa1) {
-        der_take(&mut signer_fields, "CMS unsigned attributes")?;
+        der_take(&mut signer_fields, DerField::CmsUnsignedAttributes)?;
     }
-    der_require_empty(signer_fields, "CMS signer info")?;
+    der_require_empty(signer_fields, DerField::CmsSignerInfo)?;
 
     Ok(ParsedRfc3161Timestamp {
         tst_info,
@@ -957,40 +972,41 @@ fn parse_rfc3161_signed_data(mut fields: &[u8]) -> AppResult<ParsedRfc3161Timest
 }
 
 fn parse_tst_info(raw: &[u8]) -> AppResult<([u8; 32], i64)> {
-    let tst_info = der_exact(raw, 0x30, "RFC3161 TSTInfo")?;
+    let tst_info = der_exact(raw, 0x30, DerField::Rfc3161TstInfo)?;
     let mut fields = tst_info.content;
     let version = der_positive_integer(
-        der_take_expected(&mut fields, 0x02, "RFC3161 TSTInfo version")?,
-        "RFC3161 TSTInfo version",
+        der_take_expected(&mut fields, 0x02, DerField::Rfc3161TstInfoVersion)?,
+        DerField::Rfc3161TstInfoVersion,
     )?;
     if version != [1] {
-        return Err(AppError::Validation(
-            "unsupported Sigstore RFC3161 TSTInfo version".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::TimestampInfoVersion));
     }
-    der_take_expected(&mut fields, 0x06, "RFC3161 timestamp policy")?;
-    let message_imprint = der_take_expected(&mut fields, 0x30, "RFC3161 message imprint")?;
+    der_take_expected(&mut fields, 0x06, DerField::Rfc3161TimestampPolicy)?;
+    let message_imprint = der_take_expected(&mut fields, 0x30, DerField::Rfc3161MessageImprint)?;
     let mut imprint_fields = message_imprint.content;
     parse_sha256_algorithm_identifier(der_take_expected(
         &mut imprint_fields,
         0x30,
-        "RFC3161 message-imprint algorithm",
+        DerField::Rfc3161MessageImprintAlgorithm,
     )?)?;
     let imprint = slice_to_sha256(
-        der_take_expected(&mut imprint_fields, 0x04, "RFC3161 message-imprint digest")?.content,
-        "RFC3161 message-imprint digest",
+        der_take_expected(
+            &mut imprint_fields,
+            0x04,
+            DerField::Rfc3161MessageImprintDigest,
+        )?
+        .content,
+        HashField::TimestampMessageImprint,
     )?;
-    der_require_empty(imprint_fields, "RFC3161 message imprint")?;
-    der_take_expected(&mut fields, 0x02, "RFC3161 timestamp serial number")?;
-    let generated_at = der_take_expected(&mut fields, 0x18, "RFC3161 generation time")?;
-    let generated_at = std::str::from_utf8(generated_at.content).map_err(|_| {
-        AppError::Validation("Sigstore RFC3161 generation time is not ASCII".to_string())
-    })?;
-    let generated_at = generalized_time_unix_seconds(generated_at).map_err(|error| {
-        AppError::Validation(format!("invalid Sigstore RFC3161 generation time: {error}"))
-    })?;
+    der_require_empty(imprint_fields, DerField::Rfc3161MessageImprint)?;
+    der_take_expected(&mut fields, 0x02, DerField::Rfc3161TimestampSerialNumber)?;
+    let generated_at = der_take_expected(&mut fields, 0x18, DerField::Rfc3161GenerationTime)?;
+    let generated_at = std::str::from_utf8(generated_at.content)
+        .map_err(|_| AppError::Validation(ValidationFault::TimestampTimeNotAscii))?;
+    let generated_at = generalized_time_unix_seconds(generated_at)
+        .map_err(|error| AppError::Validation(ValidationFault::TimestampTime(error)))?;
     while !fields.is_empty() {
-        der_take(&mut fields, "RFC3161 TSTInfo optional field")?;
+        der_take(&mut fields, DerField::Rfc3161TstInfoOptionalField)?;
     }
     Ok((imprint, generated_at))
 }
@@ -1002,88 +1018,78 @@ fn parse_signed_attributes(raw: &[u8]) -> AppResult<([u8; 32], [u8; 32])> {
     let mut message_digest = None;
     let mut signing_certificate_digest = None;
     while !fields.is_empty() {
-        let attribute = der_take_expected(&mut fields, 0x30, "CMS signed attribute")?;
+        let attribute = der_take_expected(&mut fields, 0x30, DerField::CmsSignedAttribute)?;
         if previous_encoding.is_some_and(|previous| previous > attribute.encoded) {
             return Err(AppError::Validation(
-                "Sigstore RFC3161 CMS signed attributes are not DER-sorted".to_string(),
+                ValidationFault::SignedAttributesUnsorted,
             ));
         }
         previous_encoding = Some(attribute.encoded);
         let mut attribute_fields = attribute.content;
-        let oid = der_take_expected(&mut attribute_fields, 0x06, "CMS attribute OID")?;
-        let values = der_take_expected(&mut attribute_fields, 0x31, "CMS attribute values")?;
-        der_require_empty(attribute_fields, "CMS signed attribute")?;
+        let oid = der_take_expected(&mut attribute_fields, 0x06, DerField::CmsAttributeOid)?;
+        let values = der_take_expected(&mut attribute_fields, 0x31, DerField::CmsAttributeValues)?;
+        der_require_empty(attribute_fields, DerField::CmsSignedAttribute)?;
         if oid.content == OID_CONTENT_TYPE {
             if content_type {
-                return Err(AppError::Validation(
-                    "Sigstore RFC3161 CMS content-type attribute is duplicated".to_string(),
-                ));
+                return Err(AppError::Validation(ValidationFault::DuplicateContentType));
             }
-            let value = der_exact(values.content, 0x06, "CMS content-type attribute")?;
+            let value = der_exact(values.content, 0x06, DerField::CmsContentTypeAttribute)?;
             if value.content != OID_TST_INFO {
-                return Err(AppError::Validation(
-                    "Sigstore RFC3161 CMS content type is not TSTInfo".to_string(),
-                ));
+                return Err(AppError::Validation(ValidationFault::ContentTypeNotTstInfo));
             }
             content_type = true;
         } else if oid.content == OID_MESSAGE_DIGEST {
             if message_digest.is_some() {
                 return Err(AppError::Validation(
-                    "Sigstore RFC3161 CMS message-digest attribute is duplicated".to_string(),
+                    ValidationFault::DuplicateMessageDigest,
                 ));
             }
             message_digest = Some(slice_to_sha256(
-                der_exact(values.content, 0x04, "CMS message-digest attribute")?.content,
-                "RFC3161 CMS message-digest attribute",
+                der_exact(values.content, 0x04, DerField::CmsMessageDigestAttribute)?.content,
+                HashField::TimestampMessageDigest,
             )?);
         } else if oid.content == OID_SIGNING_CERTIFICATE_V2 {
             if signing_certificate_digest.is_some() {
                 return Err(AppError::Validation(
-                    "Sigstore RFC3161 signing-certificate attribute is duplicated".to_string(),
+                    ValidationFault::DuplicateSigningCertificate,
                 ));
             }
             signing_certificate_digest = Some(parse_signing_certificate_v2(values.content)?);
         }
     }
     if !content_type {
-        return Err(AppError::Validation(
-            "Sigstore RFC3161 CMS signed attributes are missing content type".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::MissingContentType));
     }
     Ok((
-        message_digest.ok_or_else(|| {
-            AppError::Validation(
-                "Sigstore RFC3161 CMS signed attributes are missing message digest".to_string(),
-            )
-        })?,
-        signing_certificate_digest.ok_or_else(|| {
-            AppError::Validation(
-                "Sigstore RFC3161 CMS signed attributes are missing signing certificate"
-                    .to_string(),
-            )
-        })?,
+        message_digest.ok_or(AppError::Validation(ValidationFault::MissingMessageDigest))?,
+        signing_certificate_digest.ok_or(AppError::Validation(
+            ValidationFault::MissingSigningCertificate,
+        ))?,
     ))
 }
 
 fn parse_signing_certificate_v2(raw: &[u8]) -> AppResult<[u8; 32]> {
-    let signing_certificate = der_exact(raw, 0x30, "CMS SigningCertificateV2")?;
+    let signing_certificate = der_exact(raw, 0x30, DerField::CmsSigningCertificateV2)?;
     let mut signing_certificate_fields = signing_certificate.content;
     let certificates = der_take_expected(
         &mut signing_certificate_fields,
         0x30,
-        "CMS SigningCertificateV2 certificates",
+        DerField::CmsSigningCertificateV2Certificates,
     )?;
     let mut certificates_fields = certificates.content;
     let certificate = der_take_expected(
         &mut certificates_fields,
         0x30,
-        "CMS ESSCertIDv2 certificate",
+        DerField::CmsEssCertIdV2Certificate,
     )?;
-    der_require_empty(certificates_fields, "CMS SigningCertificateV2 certificates")?;
+    der_require_empty(
+        certificates_fields,
+        DerField::CmsSigningCertificateV2Certificates,
+    )?;
     while !signing_certificate_fields.is_empty() {
         der_take(
             &mut signing_certificate_fields,
-            "CMS SigningCertificateV2 policy",
+            DerField::CmsSigningCertificateV2Policy,
         )?;
     }
 
@@ -1092,84 +1098,90 @@ fn parse_signing_certificate_v2(raw: &[u8]) -> AppResult<[u8; 32]> {
         parse_sha256_algorithm_identifier(der_take_expected(
             &mut certificate_fields,
             0x30,
-            "CMS ESSCertIDv2 hash algorithm",
+            DerField::CmsEssCertIdV2HashAlgorithm,
         )?)?;
     }
     let digest = slice_to_sha256(
         der_take_expected(
             &mut certificate_fields,
             0x04,
-            "CMS ESSCertIDv2 certificate digest",
+            DerField::CmsEssCertIdV2CertificateDigest,
         )?
         .content,
-        "RFC3161 signing-certificate digest",
+        HashField::TimestampSigningCertificate,
     )?;
     while !certificate_fields.is_empty() {
-        der_take(&mut certificate_fields, "CMS ESSCertIDv2 issuer/serial")?;
+        der_take(
+            &mut certificate_fields,
+            DerField::CmsEssCertIdV2IssuerSerial,
+        )?;
     }
     Ok(digest)
 }
 
 fn parse_sha256_algorithm_identifier(algorithm: DerElement<'_>) -> AppResult<()> {
     let mut fields = algorithm.content;
-    der_expect_oid(&mut fields, OID_SHA256, "SHA-256 algorithm")?;
+    der_expect_oid(&mut fields, OID_SHA256, DerField::Sha256Algorithm)?;
     if !fields.is_empty() {
-        let parameters = der_take_expected(&mut fields, 0x05, "SHA-256 algorithm parameters")?;
+        let parameters = der_take_expected(&mut fields, 0x05, DerField::Sha256AlgorithmParameters)?;
         if !parameters.content.is_empty() {
             return Err(AppError::Validation(
-                "Sigstore SHA-256 algorithm has invalid parameters".to_string(),
+                ValidationFault::Sha256AlgorithmParameters,
             ));
         }
     }
-    der_require_empty(fields, "SHA-256 algorithm identifier")
+    der_require_empty(fields, DerField::Sha256AlgorithmIdentifier)
 }
 
 fn parse_cms_signature_algorithm(algorithm: DerElement<'_>) -> AppResult<CmsSignatureAlgorithm> {
     let mut fields = algorithm.content;
-    let oid = der_take_expected(&mut fields, 0x06, "CMS signature algorithm OID")?;
+    let oid = der_take_expected(&mut fields, 0x06, DerField::CmsSignatureAlgorithmOid)?;
     let parsed = if oid.content == OID_ECDSA_WITH_SHA256 {
         CmsSignatureAlgorithm::EcdsaSha256
     } else if oid.content == OID_RSA_WITH_SHA256 {
         CmsSignatureAlgorithm::RsaPkcs1Sha256
     } else {
         return Err(AppError::Validation(
-            "unsupported Sigstore RFC3161 CMS signature algorithm".to_string(),
+            ValidationFault::UnsupportedCmsSignatureAlgorithm,
         ));
     };
     if !fields.is_empty() {
-        let parameters = der_take_expected(&mut fields, 0x05, "CMS signature parameters")?;
+        let parameters = der_take_expected(&mut fields, 0x05, DerField::CmsSignatureParameters)?;
         if !parameters.content.is_empty() {
             return Err(AppError::Validation(
-                "Sigstore RFC3161 CMS signature algorithm has invalid parameters".to_string(),
+                ValidationFault::CmsSignatureAlgorithmParameters,
             ));
         }
     }
-    der_require_empty(fields, "CMS signature algorithm")?;
+    der_require_empty(fields, DerField::CmsSignatureAlgorithm)?;
     Ok(parsed)
 }
 
-fn der_expect_oid(input: &mut &[u8], expected: &[u8], label: &str) -> AppResult<()> {
-    let oid = der_take_expected(input, 0x06, label)?;
+fn der_expect_oid(input: &mut &[u8], expected: &[u8], field: DerField) -> AppResult<()> {
+    let oid = der_take_expected(input, 0x06, field)?;
     if oid.content != expected {
-        return Err(AppError::Validation(format!(
-            "Sigstore {label} is unsupported"
-        )));
+        return Err(AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::UnsupportedOid,
+        }));
     }
     Ok(())
 }
 
-fn der_positive_integer<'a>(element: DerElement<'a>, label: &str) -> AppResult<&'a [u8]> {
+fn der_positive_integer<'a>(element: DerElement<'a>, field: DerField) -> AppResult<&'a [u8]> {
     let value = element.content;
     if value.is_empty() || value[0] & 0x80 != 0 {
-        return Err(AppError::Validation(format!(
-            "Sigstore {label} is not a positive DER integer"
-        )));
+        return Err(AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::NotPositiveInteger,
+        }));
     }
     if value.len() > 1 && value[0] == 0 {
         if value[1] & 0x80 == 0 {
-            return Err(AppError::Validation(format!(
-                "Sigstore {label} is not minimally encoded"
-            )));
+            return Err(AppError::Validation(ValidationFault::Der {
+                field,
+                fault: DerFault::IntegerNotMinimal,
+            }));
         }
         Ok(&value[1..])
     } else {
@@ -1177,28 +1189,34 @@ fn der_positive_integer<'a>(element: DerElement<'a>, label: &str) -> AppResult<&
     }
 }
 
-fn der_exact<'a>(raw: &'a [u8], tag: u8, label: &str) -> AppResult<DerElement<'a>> {
+fn der_exact<'a>(raw: &'a [u8], tag: u8, field: DerField) -> AppResult<DerElement<'a>> {
     let mut input = raw;
-    let element = der_take_expected(&mut input, tag, label)?;
-    der_require_empty(input, label)?;
+    let element = der_take_expected(&mut input, tag, field)?;
+    der_require_empty(input, field)?;
     Ok(element)
 }
 
-fn der_take_expected<'a>(input: &mut &'a [u8], tag: u8, label: &str) -> AppResult<DerElement<'a>> {
-    let element = der_take(input, label)?;
+fn der_take_expected<'a>(
+    input: &mut &'a [u8],
+    tag: u8,
+    field: DerField,
+) -> AppResult<DerElement<'a>> {
+    let element = der_take(input, field)?;
     if element.tag != tag {
-        return Err(AppError::Validation(format!(
-            "Sigstore {label} has an unexpected DER tag"
-        )));
+        return Err(AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::UnexpectedTag,
+        }));
     }
     Ok(element)
 }
 
-fn der_take<'a>(input: &mut &'a [u8], label: &str) -> AppResult<DerElement<'a>> {
+fn der_take<'a>(input: &mut &'a [u8], field: DerField) -> AppResult<DerElement<'a>> {
     if input.len() < 2 || input[0] & 0x1f == 0x1f {
-        return Err(AppError::Validation(format!(
-            "Sigstore {label} has an invalid DER header"
-        )));
+        return Err(AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::InvalidHeader,
+        }));
     }
     let tag = input[0];
     let first_length = input[1];
@@ -1207,20 +1225,28 @@ fn der_take<'a>(input: &mut &'a [u8], label: &str) -> AppResult<DerElement<'a>> 
     } else {
         let length_bytes = usize::from(first_length & 0x7f);
         if length_bytes == 0 || length_bytes > std::mem::size_of::<usize>() {
-            return Err(AppError::Validation(format!(
-                "Sigstore {label} uses an invalid DER length"
-            )));
+            return Err(AppError::Validation(ValidationFault::Der {
+                field,
+                fault: DerFault::InvalidLength,
+            }));
         }
-        let length_end = 2_usize
-            .checked_add(length_bytes)
-            .ok_or_else(|| AppError::Validation(format!("Sigstore {label} DER length overflow")))?;
+        let length_end = 2_usize.checked_add(length_bytes).ok_or_else(|| {
+            AppError::Validation(ValidationFault::Der {
+                field,
+                fault: DerFault::LengthOverflow,
+            })
+        })?;
         let encoded_length = input.get(2..length_end).ok_or_else(|| {
-            AppError::Validation(format!("Sigstore {label} has a truncated DER length"))
+            AppError::Validation(ValidationFault::Der {
+                field,
+                fault: DerFault::TruncatedLength,
+            })
         })?;
         if encoded_length[0] == 0 {
-            return Err(AppError::Validation(format!(
-                "Sigstore {label} DER length is not minimally encoded"
-            )));
+            return Err(AppError::Validation(ValidationFault::Der {
+                field,
+                fault: DerFault::LengthNotMinimal,
+            }));
         }
         let mut content_len = 0_usize;
         for byte in encoded_length {
@@ -1228,22 +1254,32 @@ fn der_take<'a>(input: &mut &'a [u8], label: &str) -> AppResult<DerElement<'a>> 
                 .checked_mul(256)
                 .and_then(|length| length.checked_add(usize::from(*byte)))
                 .ok_or_else(|| {
-                    AppError::Validation(format!("Sigstore {label} DER length overflow"))
+                    AppError::Validation(ValidationFault::Der {
+                        field,
+                        fault: DerFault::LengthOverflow,
+                    })
                 })?;
         }
         if content_len < 128 {
-            return Err(AppError::Validation(format!(
-                "Sigstore {label} DER length is not minimally encoded"
-            )));
+            return Err(AppError::Validation(ValidationFault::Der {
+                field,
+                fault: DerFault::LengthNotMinimal,
+            }));
         }
         (length_end, content_len)
     };
     let encoded_len = header_len.checked_add(content_len).ok_or_else(|| {
-        AppError::Validation(format!("Sigstore {label} DER element length overflow"))
+        AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::ElementLengthOverflow,
+        })
     })?;
-    let encoded = input
-        .get(..encoded_len)
-        .ok_or_else(|| AppError::Validation(format!("Sigstore {label} contains truncated DER")))?;
+    let encoded = input.get(..encoded_len).ok_or_else(|| {
+        AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::Truncated,
+        })
+    })?;
     let content = &encoded[header_len..];
     *input = &input[encoded_len..];
     Ok(DerElement {
@@ -1272,13 +1308,14 @@ fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
     encoded
 }
 
-fn der_require_empty(input: &[u8], label: &str) -> AppResult<()> {
+fn der_require_empty(input: &[u8], field: DerField) -> AppResult<()> {
     if input.is_empty() {
         Ok(())
     } else {
-        Err(AppError::Validation(format!(
-            "Sigstore {label} contains unexpected trailing DER data"
-        )))
+        Err(AppError::Validation(ValidationFault::Der {
+            field,
+            fault: DerFault::TrailingData,
+        }))
     }
 }
 
@@ -1286,31 +1323,24 @@ fn parse_and_verify_bundle(
     raw: &str,
     rekor_keys: &RekorVerificationKeys,
 ) -> AppResult<SignedArtifactBundle> {
-    let bundle: SignedArtifactBundle = serde_json::from_str(raw).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore bundle: {error}"))
-    })?;
+    let bundle: SignedArtifactBundle = serde_json::from_str(raw)
+        .map_err(|error| AppError::Validation(ValidationFault::BundleJson(error)))?;
     let canonical_payload = serde_json_canonicalizer::to_vec(&bundle.rekor_bundle.payload)
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "failed to canonicalize Sigstore Rekor payload: {error}"
-            ))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::RekorPayloadCanonicalize(error)))?;
     let rekor_key = rekor_keys
         .get(&bundle.rekor_bundle.payload.log_id)
         .ok_or_else(|| {
-            AppError::Validation(format!(
-                "Sigstore Rekor public key '{}' is not trusted",
-                bundle.rekor_bundle.payload.log_id
-            ))
+            AppError::Validation(ValidationFault::RekorKeyNotTrusted {
+                log_id: bundle.rekor_bundle.payload.log_id.clone(),
+            })
         })?;
     if !rekor_key
         .valid_for
         .contains(bundle.rekor_bundle.payload.integrated_time)
     {
-        return Err(AppError::Validation(format!(
-            "Sigstore Rekor public key '{}' was not valid at the integrated time",
-            bundle.rekor_bundle.payload.log_id
-        )));
+        return Err(AppError::Validation(ValidationFault::RekorKeyNotValid {
+            log_id: bundle.rekor_bundle.payload.log_id,
+        }));
     }
     rekor_key
         .key
@@ -1318,40 +1348,23 @@ fn parse_and_verify_bundle(
             &canonical_payload,
             &bundle.rekor_bundle.signed_entry_timestamp,
         )
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "Sigstore Rekor bundle verification failed: {error}"
-            ))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::RekorBundleSignature(error)))?;
     Ok(bundle)
 }
 
 fn verify_blob_signature(cert_pem: &str, base64_signature: &str, raw: &[u8]) -> AppResult<()> {
-    let cert = Certificate::from_pem(cert_pem.as_bytes()).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore certificate: {error}"))
-    })?;
+    let cert = Certificate::from_pem(cert_pem.as_bytes())
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateParse(error)))?;
     let subject_public_key_info = cert
         .tbs_certificate()
         .subject_public_key_info()
         .to_der()
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "failed to encode Sigstore certificate public key: {error}"
-            ))
-        })?;
-    let verification_key =
-        VerificationKey::try_from_spki_der(&subject_public_key_info).map_err(|error| {
-            AppError::Validation(format!(
-                "failed to parse Sigstore certificate public key: {error}"
-            ))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateKeyEncode(error)))?;
+    let verification_key = VerificationKey::try_from_spki_der(&subject_public_key_info)
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateKey(error)))?;
     verification_key
         .verify_base64(raw, base64_signature)
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "Sigstore blob signature verification failed: {error}"
-            ))
-        })
+        .map_err(|error| AppError::Validation(ValidationFault::BlobSignature(error)))
 }
 
 pub(super) fn verify_rekor_hashedrekord_binding(
@@ -1362,33 +1375,27 @@ pub(super) fn verify_rekor_hashedrekord_binding(
 ) -> AppResult<()> {
     let body = base64::engine::general_purpose::STANDARD
         .decode(base64_rekor_body.as_bytes())
-        .map_err(|error| AppError::Validation(format!("invalid Rekor body encoding: {error}")))?;
+        .map_err(|error| AppError::Validation(ValidationFault::RekorBodyEncoding(error)))?;
     let body: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|error| AppError::Validation(format!("invalid Rekor body JSON: {error}")))?;
-    let kind = sigstore_bundle_string_field(&body, &["kind"], "Rekor body kind")?;
-    let api_version =
-        sigstore_bundle_string_field(&body, &["apiVersion"], "Rekor body apiVersion")?;
-    if kind != "hashedrekord" || api_version != "0.0.1" {
+        .map_err(|error| AppError::Validation(ValidationFault::RekorBodyJson(error)))?;
+    let kind = rekor_body_field(&body, RekorBodyField::Kind)?;
+    let api_version = rekor_body_field(&body, RekorBodyField::ApiVersion)?;
+    if let RekorEntryKind::Unsupported { kind, version } =
+        RekorEntryKind::from_wire(kind, api_version)
+    {
         return Err(AppError::Validation(
-            "unsupported Rekor body; expected hashedrekord v0.0.1".to_string(),
+            ValidationFault::UnsupportedRekorBody { kind, version },
         ));
     }
 
-    let hash_algorithm = sigstore_bundle_string_field(
-        &body,
-        &["spec", "data", "hash", "algorithm"],
-        "Rekor hashedrekord SHA-256 algorithm",
-    )?;
-    if !hash_algorithm.eq_ignore_ascii_case("sha256") {
-        return Err(AppError::Validation(format!(
-            "unsupported Rekor hashedrekord digest algorithm: {hash_algorithm}"
-        )));
+    let hash_algorithm = rekor_body_field(&body, RekorBodyField::DigestAlgorithm)?;
+    if let RekorDigestAlgorithm::Unsupported(word) = RekorDigestAlgorithm::from_wire(hash_algorithm)
+    {
+        return Err(AppError::Validation(
+            ValidationFault::UnsupportedRekorDigest(word),
+        ));
     }
-    let recorded_digest = sigstore_bundle_string_field(
-        &body,
-        &["spec", "data", "hash", "value"],
-        "Rekor hashedrekord digest",
-    )?;
+    let recorded_digest = rekor_body_field(&body, RekorBodyField::Digest)?;
     let digest = Sha256::digest(raw);
     let expected_hex = digest
         .iter()
@@ -1396,42 +1403,28 @@ pub(super) fn verify_rekor_hashedrekord_binding(
         .collect::<String>();
     let expected_base64 = base64::engine::general_purpose::STANDARD.encode(digest);
     if !recorded_digest.eq_ignore_ascii_case(&expected_hex) && recorded_digest != expected_base64 {
-        return Err(AppError::Validation(
-            "Rekor hashedrekord digest does not match the plugin artifact".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::RekorDigestMismatch));
     }
 
-    let recorded_signature = sigstore_bundle_string_field(
-        &body,
-        &["spec", "signature", "content"],
-        "Rekor hashedrekord signature",
-    )?;
+    let recorded_signature = rekor_body_field(&body, RekorBodyField::Signature)?;
     let outer_signature = base64::engine::general_purpose::STANDARD
         .decode(base64_signature.as_bytes())
-        .map_err(|error| {
-            AppError::Validation(format!("invalid bundle signature encoding: {error}"))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::BundleSignatureEncoding(error)))?;
     let rekor_signature = base64::engine::general_purpose::STANDARD
         .decode(recorded_signature.as_bytes())
-        .map_err(|error| {
-            AppError::Validation(format!("invalid Rekor signature encoding: {error}"))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::RekorSignatureEncoding(error)))?;
     if rekor_signature != outer_signature {
         return Err(AppError::Validation(
-            "Rekor hashedrekord signature does not match the bundle signature".to_string(),
+            ValidationFault::RekorSignatureMismatch,
         ));
     }
 
-    let recorded_certificate = sigstore_bundle_string_field(
-        &body,
-        &["spec", "signature", "publicKey", "content"],
-        "Rekor hashedrekord certificate",
-    )?;
+    let recorded_certificate = rekor_body_field(&body, RekorBodyField::Certificate)?;
     if sigstore_certificate_der(cert_pem)?
         != sigstore_certificate_der(&normalize_bundle_cert(recorded_certificate)?)?
     {
         return Err(AppError::Validation(
-            "Rekor hashedrekord certificate does not match the bundle certificate".to_string(),
+            ValidationFault::RekorCertificateMismatch,
         ));
     }
     Ok(())
@@ -1439,13 +1432,9 @@ pub(super) fn verify_rekor_hashedrekord_binding(
 
 fn sigstore_certificate_der(cert_pem: &str) -> AppResult<Vec<u8>> {
     Certificate::from_pem(cert_pem.as_bytes())
-        .map_err(|error| {
-            AppError::Validation(format!("failed to parse Sigstore certificate: {error}"))
-        })?
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateParse(error)))?
         .to_der()
-        .map_err(|error| {
-            AppError::Validation(format!("failed to encode Sigstore certificate: {error}"))
-        })
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateEncode(error)))
 }
 
 fn verify_fulcio_certificate_chain(
@@ -1453,15 +1442,14 @@ fn verify_fulcio_certificate_chain(
     integrated_time: i64,
     trust_material: &SigstoreTrustMaterial,
 ) -> AppResult<()> {
-    let cert = Certificate::from_pem(cert_pem.as_bytes()).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore certificate: {error}"))
-    })?;
-    let cert_der = cert.to_der().map_err(|error| {
-        AppError::Validation(format!("failed to encode Sigstore certificate: {error}"))
-    })?;
+    let cert = Certificate::from_pem(cert_pem.as_bytes())
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateParse(error)))?;
+    let cert_der = cert
+        .to_der()
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateEncode(error)))?;
     let cert_der = CertificateDer::from(cert_der.as_slice());
     let end_entity = EndEntityCert::try_from(&cert_der)
-        .map_err(|error| AppError::Validation(format!("invalid Sigstore certificate: {error}")))?;
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateInvalid(error)))?;
     let verification_time = rekor_integrated_time(integrated_time)?;
     let mut last_error = None;
 
@@ -1491,17 +1479,14 @@ fn verify_fulcio_certificate_chain(
         }
     }
 
-    Err(AppError::Validation(format!(
-        "Sigstore Fulcio certificate chain verification failed at the Rekor integrated time{}",
-        last_error
-            .map(|error| format!(": {error}"))
-            .unwrap_or_default()
+    Err(AppError::Validation(ValidationFault::FulcioChain(
+        last_error,
     )))
 }
 
 fn rekor_integrated_time(integrated_time: i64) -> AppResult<UnixTime> {
     let integrated_time = u64::try_from(integrated_time)
-        .map_err(|_| AppError::Validation("Sigstore Rekor integrated time is negative".into()))?;
+        .map_err(|_| AppError::Validation(ValidationFault::IntegratedTimeNegative))?;
     Ok(UnixTime::since_unix_epoch(Duration::from_secs(
         integrated_time,
     )))
@@ -1516,35 +1501,22 @@ fn verify_embedded_sct(
     let sct_list = cert
         .tbs_certificate()
         .get_extension::<SignedCertificateTimestampList>()
-        .map_err(|error| {
-            AppError::Validation(format!("failed to read Sigstore certificate SCT: {error}"))
-        })?
+        .map_err(|error| AppError::Validation(ValidationFault::SctRead(error)))?
         .map(|(_, sct_list)| sct_list)
-        .ok_or_else(|| {
-            AppError::Validation("Sigstore certificate is missing its embedded SCT".to_string())
-        })?;
-    let serialized_scts = sct_list.parse_timestamps().map_err(|error| {
-        AppError::Validation(format!(
-            "failed to parse Sigstore certificate SCT list: {error:?}"
-        ))
-    })?;
+        .ok_or(AppError::Validation(ValidationFault::MissingSct))?;
+    let serialized_scts = sct_list
+        .parse_timestamps()
+        .map_err(|error| AppError::Validation(ValidationFault::SctListParse(error)))?;
     let [serialized_sct] = serialized_scts.as_slice() else {
-        return Err(AppError::Validation(
-            "Sigstore certificate must contain exactly one embedded SCT".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::SctCount));
     };
-    let sct = serialized_sct.parse_timestamp().map_err(|error| {
-        AppError::Validation(format!(
-            "failed to parse Sigstore certificate SCT: {error:?}"
-        ))
-    })?;
-    let sct_time = i64::try_from(sct.timestamp / 1_000).map_err(|_| {
-        AppError::Validation("Sigstore certificate SCT timestamp is out of range".to_string())
-    })?;
+    let sct = serialized_sct
+        .parse_timestamp()
+        .map_err(|error| AppError::Validation(ValidationFault::SctParse(error)))?;
+    let sct_time = i64::try_from(sct.timestamp / 1_000)
+        .map_err(|_| AppError::Validation(ValidationFault::SctTimeOutOfRange))?;
     if sct_time > rekor_time {
-        return Err(AppError::Validation(
-            "Sigstore certificate SCT is newer than the Rekor integrated time".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::SctNewerThanRekor));
     }
     if !chain.valid_for.contains(sct_time)
         || !chain
@@ -1553,44 +1525,37 @@ fn verify_embedded_sct(
             .all(|validity| validity.contains(sct_time))
     {
         return Err(AppError::Validation(
-            "Sigstore Fulcio chain was not valid at the SCT timestamp".to_string(),
+            ValidationFault::FulcioChainNotValidAtSct,
         ));
     }
 
     let log_id = lower_hex(&sct.log_id.key_id);
     let ctfe_key = ctfe_keys.get(&log_id).ok_or_else(|| {
-        AppError::Validation(format!(
-            "Sigstore CT log public key '{log_id}' is not trusted"
-        ))
+        AppError::Validation(ValidationFault::CtKeyNotTrusted {
+            log_id: log_id.clone(),
+        })
     })?;
     if !ctfe_key.valid_for.contains(sct_time) {
-        return Err(AppError::Validation(format!(
-            "Sigstore CT log public key '{log_id}' was not valid at the SCT timestamp"
-        )));
+        return Err(AppError::Validation(ValidationFault::CtKeyNotValid {
+            log_id,
+        }));
     }
     verify_sct_algorithm(&ctfe_key.key_details, &sct.signature.algorithm)?;
 
     let issuer_der = chain.intermediates.first().unwrap_or(&chain.anchor_der);
-    let issuer = Certificate::from_der(issuer_der.as_ref()).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore Fulcio issuer: {error}"))
-    })?;
+    let issuer = Certificate::from_der(issuer_der.as_ref())
+        .map_err(|error| AppError::Validation(ValidationFault::FulcioIssuerParse(error)))?;
     let issuer_spki = issuer
         .tbs_certificate()
         .subject_public_key_info()
         .to_der()
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "failed to encode Sigstore Fulcio issuer public key: {error}"
-            ))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::FulcioIssuerKeyEncode(error)))?;
     let issuer_key_hash = Sha256::digest(&issuer_spki);
 
     let precert = PrecertificateTbs::without_sct_list(cert.tbs_certificate());
-    let precert_der = precert.to_der().map_err(|error| {
-        AppError::Validation(format!(
-            "failed to reconstruct Sigstore precertificate: {error}"
-        ))
-    })?;
+    let precert_der = precert
+        .to_der()
+        .map_err(|error| AppError::Validation(ValidationFault::PrecertificateEncode(error)))?;
 
     let mut signed_data = Vec::with_capacity(precert_der.len() + 64);
     signed_data.extend_from_slice(&[0, 0]);
@@ -1600,18 +1565,14 @@ fn verify_embedded_sct(
     push_tls_u24(&mut signed_data, &precert_der)?;
     let extensions = sct.extensions.as_slice();
     let extension_len = u16::try_from(extensions.len())
-        .map_err(|_| AppError::Validation("Sigstore SCT extensions are too large".to_string()))?;
+        .map_err(|_| AppError::Validation(ValidationFault::SctExtensionsTooLarge))?;
     signed_data.extend_from_slice(&extension_len.to_be_bytes());
     signed_data.extend_from_slice(extensions);
 
     ctfe_key
         .key
         .verify(&signed_data, sct.signature.signature.as_slice())
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "Sigstore certificate SCT verification failed: {error}"
-            ))
-        })
+        .map_err(|error| AppError::Validation(ValidationFault::SctSignature(error)))
 }
 
 /// The `TBSCertificate` a CT log signed: the issued certificate's, minus the
@@ -1637,7 +1598,7 @@ struct PrecertificateTbs {
 }
 
 impl PrecertificateTbs {
-    const SCT_LIST_OID: &'static str = "1.3.6.1.4.1.11129.2.4.2";
+    const SCT_LIST_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.4.2");
 
     fn without_sct_list(tbs: &x509_cert::TbsCertificate) -> Self {
         Self {
@@ -1653,7 +1614,7 @@ impl PrecertificateTbs {
             extensions: tbs.extensions().map(|extensions| {
                 extensions
                     .iter()
-                    .filter(|extension| extension.extn_id.to_string() != Self::SCT_LIST_OID)
+                    .filter(|extension| extension.extn_id != Self::SCT_LIST_OID)
                     .cloned()
                     .collect()
             }),
@@ -1662,32 +1623,32 @@ impl PrecertificateTbs {
 }
 
 fn verify_sct_algorithm(
-    key_details: &str,
+    key_details: &KeyDetails,
     algorithm: &x509_cert::ext::pkix::SignatureAndHashAlgorithm,
 ) -> AppResult<()> {
     let matches = match key_details {
-        "PKIX_ECDSA_P256_SHA_256" => matches!(
+        KeyDetails::EcdsaP256Sha256 => matches!(
             (&algorithm.hash, &algorithm.signature),
             (HashAlgorithm::Sha256, SignatureAlgorithm::Ecdsa)
         ),
-        "PKIX_ECDSA_P384_SHA_384" => matches!(
+        KeyDetails::EcdsaP384Sha384 => matches!(
             (&algorithm.hash, &algorithm.signature),
             (HashAlgorithm::Sha384, SignatureAlgorithm::Ecdsa)
         ),
-        "PKIX_ED25519" => matches!(
+        KeyDetails::Ed25519 => matches!(
             (&algorithm.hash, &algorithm.signature),
             (
                 HashAlgorithm::Intrinsic | HashAlgorithm::None,
                 SignatureAlgorithm::Ed25519
             )
         ),
-        _ => false,
+        KeyDetails::Other(_) => false,
     };
     if matches {
         Ok(())
     } else {
-        Err(AppError::Validation(format!(
-            "Sigstore SCT algorithm does not match trusted CT key type '{key_details}'"
+        Err(AppError::Validation(ValidationFault::SctAlgorithmMismatch(
+            key_details.clone(),
         )))
     }
 }
@@ -1696,7 +1657,9 @@ fn push_tls_u24(output: &mut Vec<u8>, value: &[u8]) -> AppResult<()> {
     let length = u32::try_from(value.len())
         .ok()
         .filter(|length| *length <= 0x00ff_ffff)
-        .ok_or_else(|| AppError::Validation("Sigstore precertificate is too large".to_string()))?;
+        .ok_or(AppError::Validation(
+            ValidationFault::PrecertificateTooLarge,
+        ))?;
     output.extend_from_slice(&[(length >> 16) as u8, (length >> 8) as u8, length as u8]);
     output.extend_from_slice(value);
     Ok(())
@@ -1719,16 +1682,16 @@ fn sigstore_trust_material_cache() -> AppResult<&'static RwLock<CachedSigstoreTr
 
     let embedded = load_embedded_sigstore_trust_material()?;
     let _ = SIGSTORE_TRUST_MATERIAL.set(RwLock::new(embedded));
-    SIGSTORE_TRUST_MATERIAL.get().ok_or_else(|| {
-        AppError::Repository("failed to initialize Sigstore trust material".to_string())
-    })
+    SIGSTORE_TRUST_MATERIAL
+        .get()
+        .ok_or(AppError::Repository(RepositoryFault::TrustMaterialInit))
 }
 
 fn current_sigstore_trust_material() -> AppResult<Arc<SigstoreTrustMaterial>> {
     sigstore_trust_material_cache()?
         .read()
         .map(|cached| cached.material.clone())
-        .map_err(|_| AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string()))
+        .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))
 }
 
 fn load_embedded_sigstore_trust_material() -> AppResult<CachedSigstoreTrustMaterial> {
@@ -1744,28 +1707,23 @@ fn load_sigstore_trust_material_from_snapshot(
     root: &[u8],
     provenance_json: &[u8],
 ) -> AppResult<CachedSigstoreTrustMaterial> {
-    let provenance: SigstoreTrustRootProvenance =
-        serde_json::from_slice(provenance_json).map_err(|error| {
-            AppError::Repository(format!(
-                "failed to parse embedded Sigstore trust-root provenance: {error}"
-            ))
-        })?;
+    let provenance: SigstoreTrustRootProvenance = serde_json::from_slice(provenance_json)
+        .map_err(|error| AppError::Repository(RepositoryFault::ProvenanceParse(error)))?;
     if provenance.schema_version != 1
         || provenance.target != "trusted_root.json"
         || provenance.source.trim().is_empty()
     {
-        return Err(AppError::Repository(
-            "embedded Sigstore trust-root provenance has an invalid schema, source, or target"
-                .to_string(),
-        ));
+        return Err(AppError::Repository(RepositoryFault::ProvenanceInvalid));
     }
 
     let digest = lower_hex(&Sha256::digest(root));
     if !digest.eq_ignore_ascii_case(&provenance.sha256) {
-        return Err(AppError::Repository(format!(
-            "embedded Sigstore trust-root digest mismatch: expected {}, got {digest}",
-            provenance.sha256
-        )));
+        return Err(AppError::Repository(
+            RepositoryFault::TrustRootDigestMismatch {
+                expected: provenance.sha256,
+                actual: digest,
+            },
+        ));
     }
     let material = Arc::new(parse_trusted_root_document(root)?);
     let source = format!(
@@ -1785,12 +1743,9 @@ fn load_sigstore_trust_material_from_snapshot(
 async fn retrieve_sigstore_trust_material(
     client: Option<reqwest::Client>,
 ) -> AppResult<CachedSigstoreTrustMaterial> {
-    let trusted_root_json =
-        tuf_refresh::fetch_trusted_root_json(client)
-            .await
-            .map_err(|error| {
-                AppError::Repository(format!("failed to load Sigstore trust root: {error}"))
-            })?;
+    let trusted_root_json = tuf_refresh::fetch_trusted_root_json(client)
+        .await
+        .map_err(|error| AppError::Repository(RepositoryFault::TrustRootFetch(error)))?;
     let digest = lower_hex(&Sha256::digest(&trusted_root_json));
     let material = Arc::new(parse_trusted_root_document(&trusted_root_json)?);
     Ok(CachedSigstoreTrustMaterial {
@@ -1803,45 +1758,39 @@ async fn retrieve_sigstore_trust_material(
 }
 
 fn parse_trusted_root_document(raw: &[u8]) -> AppResult<SigstoreTrustMaterial> {
-    let trusted_root: TrustedRootDocument = serde_json::from_slice(raw).map_err(|error| {
-        AppError::Repository(format!(
-            "failed to parse Sigstore trusted_root.json: {error}"
-        ))
-    })?;
+    let trusted_root: TrustedRootDocument = serde_json::from_slice(raw)
+        .map_err(|error| AppError::Repository(RepositoryFault::TrustRootParse(error)))?;
     if !trusted_root
         .media_type
         .starts_with("application/vnd.dev.sigstore.trustedroot")
     {
-        return Err(AppError::Repository(format!(
-            "unsupported Sigstore trusted-root media type '{}'",
-            trusted_root.media_type
-        )));
+        return Err(AppError::Repository(
+            RepositoryFault::UnsupportedTrustRootMediaType(trusted_root.media_type),
+        ));
     }
 
-    let rekor_keys = parse_trusted_log_keys(trusted_root.tlogs, "Rekor")?;
-    let ctfe_keys = parse_trusted_log_keys(trusted_root.ctlogs, "CT")?;
-    let fulcio_chains =
-        parse_certificate_authority_trust_chains(trusted_root.certificate_authorities, "Fulcio")?;
-    let tsa_chains =
-        parse_certificate_authority_trust_chains(trusted_root.timestamp_authorities, "timestamp")?;
+    let rekor_keys = parse_trusted_log_keys(trusted_root.tlogs, TrustedLog::Rekor)?;
+    let ctfe_keys = parse_trusted_log_keys(trusted_root.ctlogs, TrustedLog::Ct)?;
+    let fulcio_chains = parse_certificate_authority_trust_chains(
+        trusted_root.certificate_authorities,
+        TrustedAuthority::Fulcio,
+    )?;
+    let tsa_chains = parse_certificate_authority_trust_chains(
+        trusted_root.timestamp_authorities,
+        TrustedAuthority::Timestamp,
+    )?;
     if rekor_keys.is_empty() {
-        return Err(AppError::Repository(
-            "Sigstore Rekor trust root is empty".to_string(),
-        ));
+        return Err(AppError::Repository(RepositoryFault::RekorTrustRootEmpty));
     }
     if ctfe_keys.is_empty() {
-        return Err(AppError::Repository(
-            "Sigstore CT trust root is empty".to_string(),
-        ));
+        return Err(AppError::Repository(RepositoryFault::CtTrustRootEmpty));
     }
     if fulcio_chains.is_empty() {
-        return Err(AppError::Repository(
-            "Sigstore Fulcio trust root is empty".to_string(),
-        ));
+        return Err(AppError::Repository(RepositoryFault::FulcioTrustRootEmpty));
     }
     if tsa_chains.is_empty() {
         return Err(AppError::Repository(
-            "Sigstore timestamp-authority trust root is empty".to_string(),
+            RepositoryFault::TimestampTrustRootEmpty,
         ));
     }
     Ok(SigstoreTrustMaterial {
@@ -1854,22 +1803,27 @@ fn parse_trusted_root_document(raw: &[u8]) -> AppResult<SigstoreTrustMaterial> {
 
 fn parse_trusted_log_keys(
     logs: Vec<TrustedLogInstance>,
-    label: &str,
+    kind: TrustedLog,
 ) -> AppResult<BTreeMap<String, TimedVerificationKey>> {
     let mut parsed = BTreeMap::new();
     for log in logs {
         let key_id = lower_hex(&decode_trusted_root_base64(
             &log.log_id.key_id,
-            &format!("{label} log ID"),
+            TrustRootField::LogId { log: kind },
         )?);
         let key_der = decode_trusted_root_base64(
             &log.public_key.raw_bytes,
-            &format!("{label} public key '{key_id}'"),
+            TrustRootField::LogKey {
+                log: kind,
+                key_id: key_id.clone(),
+            },
         )?;
         let key = VerificationKey::try_from_spki_der(&key_der).map_err(|error| {
-            AppError::Repository(format!(
-                "failed to parse Sigstore {label} public key '{key_id}': {error}"
-            ))
+            AppError::Repository(RepositoryFault::TrustedLogKey {
+                log: kind,
+                key_id: key_id.clone(),
+                error,
+            })
         })?;
         let value = TimedVerificationKey {
             key,
@@ -1877,9 +1831,10 @@ fn parse_trusted_log_keys(
             key_details: log.public_key.key_details,
         };
         if parsed.insert(key_id.clone(), value).is_some() {
-            return Err(AppError::Repository(format!(
-                "Sigstore trust root contains duplicate {label} log ID '{key_id}'"
-            )));
+            return Err(AppError::Repository(RepositoryFault::DuplicateTrustedLog {
+                log: kind,
+                key_id,
+            }));
         }
     }
     Ok(parsed)
@@ -1887,7 +1842,7 @@ fn parse_trusted_log_keys(
 
 fn parse_certificate_authority_trust_chains(
     authorities: Vec<TrustedCertificateAuthority>,
-    label: &str,
+    kind: TrustedAuthority,
 ) -> AppResult<Vec<CertificateAuthorityTrustChain>> {
     authorities
         .into_iter()
@@ -1901,28 +1856,33 @@ fn parse_certificate_authority_trust_chains(
                 .map(|(certificate_index, certificate)| {
                     decode_trusted_root_base64(
                         &certificate.raw_bytes,
-                        &format!(
-                            "{label} authority {authority_index} certificate {certificate_index}"
-                        ),
+                        TrustRootField::AuthorityCertificate {
+                            authority: kind,
+                            authority_index,
+                            certificate_index,
+                        },
                     )
                     .map(CertificateDer::from)
                 })
                 .collect::<AppResult<Vec<_>>>()?;
             let certificate_validity = certificates
                 .iter()
-                .map(x509_certificate_validity)
+                .map(|certificate| x509_certificate_validity(certificate, kind))
                 .collect::<AppResult<Vec<_>>>()?;
             let anchor_der = certificates.pop().ok_or_else(|| {
-                AppError::Repository(format!(
-                    "Sigstore Fulcio authority {authority_index} has an empty certificate chain"
-                ))
+                AppError::Repository(RepositoryFault::AuthorityChainEmpty {
+                    authority: kind,
+                    index: authority_index,
+                })
             })?;
             let anchor = webpki::anchor_from_trusted_cert(&anchor_der)
                 .map(|anchor| anchor.to_owned())
                 .map_err(|error| {
-                    AppError::Repository(format!(
-                        "failed to parse Sigstore Fulcio authority {authority_index} anchor: {error}"
-                    ))
+                    AppError::Repository(RepositoryFault::AuthorityAnchor {
+                        authority: kind,
+                        index: authority_index,
+                        error,
+                    })
                 })?;
             Ok(CertificateAuthorityTrustChain {
                 anchor,
@@ -1935,41 +1895,27 @@ fn parse_certificate_authority_trust_chains(
         .collect()
 }
 
-fn x509_certificate_validity(cert_der: &CertificateDer<'_>) -> AppResult<TimeWindow> {
+fn x509_certificate_validity(
+    cert_der: &CertificateDer<'_>,
+    kind: TrustedAuthority,
+) -> AppResult<TimeWindow> {
     let cert = Certificate::from_der(cert_der.as_ref()).map_err(|error| {
-        AppError::Repository(format!(
-            "failed to parse Sigstore Fulcio certificate validity: {error}"
-        ))
+        AppError::Repository(RepositoryFault::AuthorityCertificateParse {
+            authority: kind,
+            error,
+        })
     })?;
     let validity = &cert.tbs_certificate().validity();
     let start = i64::try_from(validity.not_before.to_unix_duration().as_secs()).map_err(|_| {
-        AppError::Repository("Sigstore Fulcio certificate notBefore is out of range".to_string())
+        AppError::Repository(RepositoryFault::AuthorityNotBeforeOutOfRange { authority: kind })
     })?;
     let end = i64::try_from(validity.not_after.to_unix_duration().as_secs()).map_err(|_| {
-        AppError::Repository("Sigstore Fulcio certificate notAfter is out of range".to_string())
+        AppError::Repository(RepositoryFault::AuthorityNotAfterOutOfRange { authority: kind })
     })?;
     Ok(TimeWindow {
         start: Some(start),
         end: Some(end),
     })
-}
-
-/// Why a time in signed material was not read.
-#[derive(Debug)]
-enum TimeTextError {
-    /// The text is not in the one spelling the format allows.
-    Shape,
-    /// The spelling is right and the value is not a real time, or is out of range.
-    Value(jiff::Error),
-}
-
-impl std::fmt::Display for TimeTextError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Shape => f.write_str("the time is not written in the expected form"),
-            Self::Value(error) => error.fmt(f),
-        }
-    }
 }
 
 fn all_digits(bytes: &[u8]) -> bool {
@@ -2047,31 +1993,29 @@ fn rfc3339_unix_seconds(text: &str) -> Result<i64, TimeTextError> {
 }
 
 fn parse_trusted_time_window(range: &TrustedTimeRange) -> AppResult<TimeWindow> {
-    let parse = |value: &str, label: &str| {
+    let parse = |value: &str, bound: TimeBound| {
         rfc3339_unix_seconds(value).map_err(|error| {
-            AppError::Repository(format!(
-                "invalid Sigstore trust-root {label} timestamp '{value}': {error}"
-            ))
+            AppError::Repository(RepositoryFault::TrustRootTime {
+                bound,
+                value: value.to_string(),
+                error,
+            })
         })
     };
     Ok(TimeWindow {
-        start: Some(parse(&range.start, "start")?),
+        start: Some(parse(&range.start, TimeBound::Start)?),
         end: range
             .end
             .as_deref()
-            .map(|end| parse(end, "end"))
+            .map(|end| parse(end, TimeBound::End))
             .transpose()?,
     })
 }
 
-fn decode_trusted_root_base64(value: &str, label: &str) -> AppResult<Vec<u8>> {
+fn decode_trusted_root_base64(value: &str, field: TrustRootField) -> AppResult<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(value.as_bytes())
-        .map_err(|error| {
-            AppError::Repository(format!(
-                "invalid base64 encoding for Sigstore trust-root {label}: {error}"
-            ))
-        })
+        .map_err(|error| AppError::Repository(RepositoryFault::TrustRootEncoding { field, error }))
 }
 
 pub async fn prime_sigstore_trust_roots() -> AppResult<()> {
@@ -2095,9 +2039,7 @@ async fn prime_sigstore_trust_roots_over(client: Option<reqwest::Client>) -> App
 
     if cache
         .read()
-        .map_err(|_| {
-            AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-        })?
+        .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))?
         .refreshed_at
         .is_some_and(|refreshed_at| refreshed_at >= requested_at)
     {
@@ -2115,9 +2057,9 @@ async fn prime_sigstore_trust_roots_over(client: Option<reqwest::Client>) -> App
     let refreshed = match refresh_result {
         Ok(Ok(refreshed)) => refreshed,
         Ok(Err(error)) => {
-            let current = cache.read().map_err(|_| {
-                AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-            })?;
+            let current = cache
+                .read()
+                .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))?;
             warn!(
                 error = %error,
                 retained_digest = %current.digest,
@@ -2129,13 +2071,12 @@ async fn prime_sigstore_trust_roots_over(client: Option<reqwest::Client>) -> App
             return Err(error);
         }
         Err(_) => {
-            let error = AppError::Repository(format!(
-                "Sigstore trust-root refresh timed out after {} seconds",
-                SIGSTORE_TRUST_REFRESH_TIMEOUT.as_secs()
-            ));
-            let current = cache.read().map_err(|_| {
-                AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-            })?;
+            let error = AppError::Repository(RepositoryFault::RefreshTimedOut {
+                seconds: SIGSTORE_TRUST_REFRESH_TIMEOUT.as_secs(),
+            });
+            let current = cache
+                .read()
+                .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))?;
             warn!(
                 retained_digest = %current.digest,
                 retained_source = %current.source,
@@ -2148,9 +2089,9 @@ async fn prime_sigstore_trust_roots_over(client: Option<reqwest::Client>) -> App
     };
     let digest = refreshed.digest.clone();
     let source = refreshed.source.clone();
-    *cache.write().map_err(|_| {
-        AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-    })? = refreshed;
+    *cache
+        .write()
+        .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))? = refreshed;
     drop(refresh_guard);
     info!(%digest, %source, duration_ms, outcome = "success", "refreshed Sigstore trust material");
     Ok(())
@@ -2170,13 +2111,13 @@ pub fn install_sigstore_trust_snapshot(root: &[u8], provenance_json: &[u8]) -> A
             info!(%digest, %source, "installed host Sigstore trust snapshot");
             return Ok(());
         }
-        Err(snapshot) => snapshot.into_inner().map_err(|_| {
-            AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-        })?,
+        Err(snapshot) => snapshot
+            .into_inner()
+            .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))?,
     };
-    let mut cache = sigstore_trust_material_cache()?.write().map_err(|_| {
-        AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-    })?;
+    let mut cache = sigstore_trust_material_cache()?
+        .write()
+        .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))?;
     if cache.refreshed_at.is_none() {
         *cache = snapshot;
         info!(%digest, %source, "installed host Sigstore trust snapshot");
@@ -2202,17 +2143,13 @@ async fn refresh_sigstore_trusted_root_over(client: Option<reqwest::Client>) -> 
     prime_sigstore_trust_roots_over(client).await?;
     sigstore_trust_material_cache()?
         .read()
-        .map_err(|_| {
-            AppError::Repository("Sigstore trust-root cache lock is poisoned".to_string())
-        })?
+        .map_err(|_| AppError::Repository(RepositoryFault::TrustCachePoisoned))?
         .refreshed_json
         .as_deref()
         .map(<[u8]>::to_vec)
-        .ok_or_else(|| {
-            AppError::Repository(
-                "Sigstore trust material was not refreshed from the network".to_string(),
-            )
-        })
+        .ok_or(AppError::Repository(
+            RepositoryFault::TrustMaterialNotRefreshed,
+        ))
 }
 
 #[derive(Debug, Default)]
@@ -2223,32 +2160,32 @@ struct CertificateIdentity {
 }
 
 fn verify_signer_identity(cert_pem: &str, required_signer: &RequiredSigner) -> AppResult<()> {
-    let cert = Certificate::from_pem(cert_pem.as_bytes()).map_err(|error| {
-        AppError::Validation(format!("failed to parse Sigstore certificate: {error}"))
-    })?;
+    let cert = Certificate::from_pem(cert_pem.as_bytes())
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateParse(error)))?;
     let mut identity = CertificateIdentity::default();
     identity
         .issuers
-        .extend(cert_extension_raw_utf8(&cert, SIGSTORE_OIDC_ISSUER_OID)?);
-    identity
-        .issuers
-        .extend(cert_extension_der_utf8(&cert, SIGSTORE_OIDC_ISSUER_V2_OID)?);
+        .extend(cert_extension_raw_utf8(&cert, SignerExtension::OidcIssuer)?);
+    identity.issuers.extend(cert_extension_der_utf8(
+        &cert,
+        SignerExtension::OidcIssuerV2,
+    )?);
     identity.repositories.extend(cert_extension_raw_utf8(
         &cert,
-        SIGSTORE_GITHUB_WORKFLOW_REPOSITORY_OID,
+        SignerExtension::GithubWorkflowRepository,
     )?);
     identity.repositories.extend(cert_extension_der_utf8(
         &cert,
-        SIGSTORE_SOURCE_REPOSITORY_URI_OID,
+        SignerExtension::SourceRepositoryUri,
     )?);
     identity.workflow_uris = cert_subject_uris(&cert)?;
     identity.workflow_uris.extend(cert_extension_der_utf8(
         &cert,
-        SIGSTORE_BUILD_SIGNER_URI_OID,
+        SignerExtension::BuildSignerUri,
     )?);
     identity.workflow_uris.extend(cert_extension_der_utf8(
         &cert,
-        SIGSTORE_BUILD_CONFIG_URI_OID,
+        SignerExtension::BuildConfigUri,
     )?);
     verify_certificate_identity(&identity, required_signer)
 }
@@ -2263,9 +2200,9 @@ fn verify_certificate_identity(
             .iter()
             .any(|issuer| issuer != GITHUB_ACTIONS_OIDC_ISSUER)
     {
-        return Err(AppError::Validation(format!(
-            "Sigstore OIDC issuer mismatch: expected '{GITHUB_ACTIONS_OIDC_ISSUER}'"
-        )));
+        return Err(AppError::Validation(ValidationFault::IssuerMismatch {
+            expected: GITHUB_ACTIONS_OIDC_ISSUER,
+        }));
     }
 
     let repository_uri = format!("https://github.com/{}", required_signer.github_repository);
@@ -2274,10 +2211,9 @@ fn verify_certificate_identity(
             repository != &required_signer.github_repository && repository != &repository_uri
         })
     {
-        return Err(AppError::Validation(format!(
-            "Sigstore signer repo mismatch: expected '{}'",
-            required_signer.github_repository
-        )));
+        return Err(AppError::Validation(ValidationFault::RepositoryMismatch {
+            expected: required_signer.github_repository.clone(),
+        }));
     }
 
     if let Some(expected_workflow) = required_signer.github_workflow.as_deref() {
@@ -2290,19 +2226,14 @@ fn verify_certificate_identity(
             )
         });
         if !matched {
-            let expected_ref = required_signer
-                .github_ref
-                .as_deref()
-                .unwrap_or("a refs/tags/* release ref");
-            return Err(AppError::Validation(format!(
-                "Sigstore workflow identity mismatch for '{}'; expected '{}@{}'",
-                required_signer.github_repository, expected_workflow, expected_ref
-            )));
+            return Err(AppError::Validation(ValidationFault::WorkflowMismatch {
+                repository: required_signer.github_repository.clone(),
+                workflow: expected_workflow.to_string(),
+                git_ref: required_signer.github_ref.clone(),
+            }));
         }
     } else if required_signer.github_ref.is_some() {
-        return Err(AppError::Validation(
-            "Sigstore signer policy cannot require a Git ref without a workflow".to_string(),
-        ));
+        return Err(AppError::Validation(ValidationFault::RefWithoutWorkflow));
     }
     Ok(())
 }
@@ -2334,22 +2265,23 @@ fn github_workflow_uri_matches(
         && ref_matches
 }
 
-fn sigstore_bundle_value<'a>(
-    value: &'a serde_json::Value,
-    path: &[&str],
-) -> Option<&'a serde_json::Value> {
-    path.iter()
-        .try_fold(value, |current, segment| current.get(*segment))
+const fn rekor_body_path(field: RekorBodyField) -> &'static [&'static str] {
+    match field {
+        RekorBodyField::Kind => &["kind"],
+        RekorBodyField::ApiVersion => &["apiVersion"],
+        RekorBodyField::DigestAlgorithm => &["spec", "data", "hash", "algorithm"],
+        RekorBodyField::Digest => &["spec", "data", "hash", "value"],
+        RekorBodyField::Signature => &["spec", "signature", "content"],
+        RekorBodyField::Certificate => &["spec", "signature", "publicKey", "content"],
+    }
 }
 
-fn sigstore_bundle_string_field<'a>(
-    value: &'a serde_json::Value,
-    path: &[&str],
-    label: &str,
-) -> AppResult<&'a str> {
-    sigstore_bundle_value(value, path)
+fn rekor_body_field(body: &serde_json::Value, field: RekorBodyField) -> AppResult<&str> {
+    rekor_body_path(field)
+        .iter()
+        .try_fold(body, |current, segment| current.get(*segment))
         .and_then(|value| value.as_str())
-        .ok_or_else(|| AppError::Validation(format!("Sigstore bundle missing {label}")))
+        .ok_or_else(|| AppError::Validation(ValidationFault::MissingRekorBodyField(field)))
 }
 
 pub(super) fn normalize_bundle_cert(cert: &str) -> AppResult<String> {
@@ -2358,9 +2290,7 @@ pub(super) fn normalize_bundle_cert(cert: &str) -> AppResult<String> {
     }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(cert.as_bytes())
-        .map_err(|error| {
-            AppError::Validation(format!("invalid base64 Sigstore certificate: {error}"))
-        })?;
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateEncoding(error)))?;
     if let Ok(decoded_text) = String::from_utf8(decoded.clone())
         && decoded_text.contains("-----BEGIN CERTIFICATE-----")
     {
@@ -2380,45 +2310,52 @@ pub(super) fn pem_encode_certificate(der: &[u8]) -> String {
     pem
 }
 
-fn cert_extension<'a>(cert: &'a Certificate, oid: &str) -> AppResult<Option<&'a Extension>> {
+fn cert_extension<'a>(
+    cert: &'a Certificate,
+    wanted: SignerExtension,
+) -> AppResult<Option<&'a Extension>> {
     let Some(extensions) = cert.tbs_certificate().extensions() else {
         return Ok(None);
     };
+    let oid = ObjectIdentifier::new_unwrap(wanted.as_str());
     let mut matches = extensions
         .iter()
-        .filter(|ext: &&Extension| ext.extn_id.to_string() == oid);
+        .filter(|ext: &&Extension| ext.extn_id == oid);
     let extension = matches.next();
     if matches.next().is_some() {
-        return Err(AppError::Validation(format!(
-            "Sigstore certificate contains duplicate extension {oid}"
+        return Err(AppError::Validation(ValidationFault::DuplicateExtension(
+            wanted,
         )));
     }
     Ok(extension)
 }
 
-fn cert_extension_raw_utf8(cert: &Certificate, oid: &str) -> AppResult<Option<String>> {
-    cert_extension(cert, oid)?
+fn cert_extension_raw_utf8(
+    cert: &Certificate,
+    wanted: SignerExtension,
+) -> AppResult<Option<String>> {
+    cert_extension(cert, wanted)?
         .map(|extension| {
             std::str::from_utf8(extension.extn_value.as_bytes())
                 .map(str::to_owned)
-                .map_err(|_| {
-                    AppError::Validation(format!(
-                        "Sigstore certificate extension {oid} is not valid UTF-8"
-                    ))
-                })
+                .map_err(|_| AppError::Validation(ValidationFault::ExtensionUtf8(wanted)))
         })
         .transpose()
 }
 
-fn cert_extension_der_utf8(cert: &Certificate, oid: &str) -> AppResult<Option<String>> {
-    cert_extension(cert, oid)?
+fn cert_extension_der_utf8(
+    cert: &Certificate,
+    wanted: SignerExtension,
+) -> AppResult<Option<String>> {
+    cert_extension(cert, wanted)?
         .map(|extension| {
             Utf8StringRef::from_der(extension.extn_value.as_bytes())
                 .map(|value| value.as_str().to_owned())
                 .map_err(|error| {
-                    AppError::Validation(format!(
-                        "Sigstore certificate extension {oid} is not valid DER UTF8String: {error}"
-                    ))
+                    AppError::Validation(ValidationFault::ExtensionDerUtf8 {
+                        extension: wanted,
+                        error,
+                    })
                 })
         })
         .transpose()
@@ -2428,7 +2365,7 @@ fn cert_subject_uris(cert: &Certificate) -> AppResult<Vec<String>> {
     let san = cert
         .tbs_certificate()
         .get_extension::<SubjectAltName>()
-        .map_err(|error| AppError::Validation(format!("failed to read certificate SAN: {error}")))?
+        .map_err(|error| AppError::Validation(ValidationFault::CertificateSanRead(error)))?
         .map(|(_, san)| san);
     let Some(san) = san else {
         return Ok(Vec::new());
@@ -2578,7 +2515,7 @@ mod tests {
             TimedVerificationKey {
                 key: signer.verification_key(),
                 valid_for: TimeWindow::default(),
-                key_details: "PKIX_ECDSA_P256_SHA_256".to_string(),
+                key_details: KeyDetails::EcdsaP256Sha256,
             },
         )]);
         (bundle, keys)
@@ -2650,7 +2587,7 @@ mod tests {
             TimedVerificationKey {
                 key: signer.verification_key(),
                 valid_for: TimeWindow::default(),
-                key_details: "PKIX_ECDSA_P256_SHA_256".to_string(),
+                key_details: KeyDetails::EcdsaP256Sha256,
             },
         )]);
         (entry, keys)
@@ -2669,7 +2606,13 @@ mod tests {
 
         let error = parse_and_verify_bundle(&bundle, &BTreeMap::new())
             .expect_err("unknown Rekor key must fail closed");
-        assert!(error.to_string().contains("is not trusted"));
+        assert!(
+            matches!(
+                error,
+                AppError::Validation(ValidationFault::RekorKeyNotTrusted { .. })
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2684,9 +2627,11 @@ mod tests {
         let error = parse_and_verify_bundle(&bundle.to_string(), &keys)
             .expect_err("invalid Rekor signature must fail closed");
         assert!(
-            error
-                .to_string()
-                .contains("Rekor bundle verification failed")
+            matches!(
+                error,
+                AppError::Validation(ValidationFault::RekorBundleSignature(_))
+            ),
+            "{error}"
         );
     }
 
@@ -2701,9 +2646,11 @@ mod tests {
         let error = parse_and_verify_bundle(&bundle, &keys)
             .expect_err("Rekor key outside its validity window must fail closed");
         assert!(
-            error
-                .to_string()
-                .contains("not valid at the integrated time")
+            matches!(
+                error,
+                AppError::Validation(ValidationFault::RekorKeyNotValid { .. })
+            ),
+            "{error}"
         );
     }
 
@@ -2729,7 +2676,13 @@ mod tests {
 
         let error = verify_v03_tlog_entry(&entry, &keys)
             .expect_err("tampered v0.3 inclusion proof must fail closed");
-        assert!(error.to_string().contains("checkpoint"));
+        assert!(
+            matches!(
+                error,
+                AppError::Validation(ValidationFault::CheckpointRootMismatch)
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2764,7 +2717,7 @@ mod tests {
         let cert_pem = normalize_bundle_cert(&legacy_bundle.cert).expect("normalize fixture cert");
         let cert_der = sigstore_certificate_der(&cert_pem).expect("decode fixture cert");
         let v03_bundle = serde_json::json!({
-            "mediaType": SIGSTORE_BUNDLE_V03_MEDIA_TYPE,
+            "mediaType": BundleMediaType::V03.as_str(),
             "verificationMaterial": {
                 "certificate": {
                     "rawBytes": base64::engine::general_purpose::STANDARD.encode(cert_der),
@@ -2947,7 +2900,13 @@ mod tests {
 
         let error = verify_certificate_identity(&identity, &required_github_signer())
             .expect_err("wrong issuer must fail closed");
-        assert!(error.to_string().contains("OIDC issuer mismatch"));
+        assert!(
+            matches!(
+                error,
+                AppError::Validation(ValidationFault::IssuerMismatch { .. })
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2972,7 +2931,13 @@ mod tests {
         )
         .err()
         .expect("tampered embedded trust root must fail closed");
-        assert!(error.to_string().contains("digest mismatch"));
+        assert!(
+            matches!(
+                error,
+                AppError::Repository(RepositoryFault::TrustRootDigestMismatch { .. })
+            ),
+            "{error}"
+        );
 
         let malformed = b"not a trusted root";
         let receipt = serde_json::to_vec(&serde_json::json!({
@@ -2986,9 +2951,11 @@ mod tests {
             .err()
             .expect("malformed embedded trust root must fail closed");
         assert!(
-            error
-                .to_string()
-                .contains("failed to parse Sigstore trusted_root.json")
+            matches!(
+                error,
+                AppError::Repository(RepositoryFault::TrustRootParse(_))
+            ),
+            "{error}"
         );
     }
 }
@@ -3072,7 +3039,13 @@ mod binding_tests {
             &body,
         )
         .expect_err("signature transplant must fail before certificate parsing");
-        assert!(error.to_string().contains("signature does not match"));
+        assert!(
+            matches!(
+                error,
+                AppError::Validation(ValidationFault::RekorSignatureMismatch)
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3090,12 +3063,24 @@ mod binding_tests {
             &body,
         )
         .expect_err("Rekor digest must bind to the artifact");
-        assert!(digest_error.to_string().contains("digest"));
+        assert!(
+            matches!(
+                digest_error,
+                AppError::Validation(ValidationFault::RekorDigestMismatch)
+            ),
+            "{digest_error}"
+        );
 
         let malformed_error =
             verify_rekor_hashedrekord_binding(raw, &signature, cert_pem, "not-base64")
                 .expect_err("malformed Rekor body must fail");
-        assert!(malformed_error.to_string().contains("encoding"));
+        assert!(
+            matches!(
+                malformed_error,
+                AppError::Validation(ValidationFault::RekorBodyEncoding(_))
+            ),
+            "{malformed_error}"
+        );
 
         let unsupported_body = base64::engine::general_purpose::STANDARD.encode(
             serde_json::to_vec(&serde_json::json!({
@@ -3109,9 +3094,11 @@ mod binding_tests {
             verify_rekor_hashedrekord_binding(raw, &signature, cert_pem, &unsupported_body)
                 .expect_err("unsupported Rekor body must fail");
         assert!(
-            unsupported_error
-                .to_string()
-                .contains("unsupported Rekor body")
+            matches!(
+                unsupported_error,
+                AppError::Validation(ValidationFault::UnsupportedRekorBody { .. })
+            ),
+            "{unsupported_error}"
         );
 
         let alternate_cert = cert_pems
@@ -3122,7 +3109,13 @@ mod binding_tests {
         let certificate_error =
             verify_rekor_hashedrekord_binding(raw, &signature, cert_pem, &certificate_body)
                 .expect_err("Rekor certificate must bind to the bundle certificate");
-        assert!(certificate_error.to_string().contains("certificate"));
+        assert!(
+            matches!(
+                certificate_error,
+                AppError::Validation(ValidationFault::RekorCertificateMismatch)
+            ),
+            "{certificate_error}"
+        );
     }
 
     /// Talks to the real Sigstore TUF CDN.
@@ -3133,7 +3126,13 @@ mod binding_tests {
         let error =
             install_sigstore_trust_snapshot(&tampered, EMBEDDED_SIGSTORE_TRUST_ROOT_PROVENANCE)
                 .expect_err("a snapshot that does not match its receipt must be refused");
-        assert!(error.to_string().contains("digest mismatch"));
+        assert!(
+            matches!(
+                error,
+                AppError::Repository(RepositoryFault::TrustRootDigestMismatch { .. })
+            ),
+            "{error}"
+        );
 
         install_sigstore_trust_snapshot(
             EMBEDDED_SIGSTORE_TRUST_ROOT,
